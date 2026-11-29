@@ -1,0 +1,213 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="dark">
+  <title>playlist.cubus.sh — Subject-Aware Living Stage</title>
+  <link rel="stylesheet" href="./styles.css">
+  <script type="module" src="./app.js"></script>
+</head>
+<body>
+  <!-- Full-bleed pre-baked depth-blur Backdrop stage (A/B crossfade, zero runtime blur) -->
+  <div class="backdrop-stage" aria-hidden="true">
+    <div class="backdrop-fallback"></div>
+    <img class="backdrop-layer is-active" id="backdrop-a" alt="" decoding="async">
+    <img class="backdrop-layer" id="backdrop-b" alt="" decoding="async">
+    <div class="backdrop-vignette"></div>
+  </div>
+
+  <!-- Full-viewport 8x5 Auto-Choreographed Stage -->
+  <div class="workspace">
+    <main class="board-shell" id="board-shell">
+      <div class="widget-board" id="widget-board" aria-label="Music showcase stage">
+        <!-- CARD 1: Track Info -->
+        <section class="widget-card liquid-glass card-info" id="card-info" data-card-id="info" aria-label="Now Playing">
+          <div class="card-chrome">
+            <span class="card-label">Now Playing</span>
+          </div>
+
+          <div class="card-body info-body">
+            <div class="art-stage">
+              <div class="art-frame" id="art-frame">
+                <img class="album-art" id="album-art" alt="Album artwork" decoding="async">
+                <div class="art-fallback" id="art-fallback" aria-hidden="true">
+                  <svg class="icon-lg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M9 18V5l12-2v13"></path>
+                    <circle cx="6" cy="18" r="3"></circle>
+                    <circle cx="18" cy="16" r="3"></circle>
+                  </svg>
+                </div>
+                <div class="pip-stage" id="pip-stage" aria-hidden="true" inert>
+                  <div id="yt-player-mount" class="yt-player-mount"></div>
+                </div>
+                <div class="art-overlay-meta">
+                  <div class="overlay-title" id="info-title-compact">Loading...</div>
+                  <div class="overlay-artist" id="info-artist-compact"></div>
+                </div>
+              </div>
+            </div>
+
+            <div class="info-meta">
+              <div class="info-titles">
+                <h1 class="track-title" id="info-title">Loading...</h1>
+                <p class="track-artist" id="info-artist"></p>
+              </div>
+
+              <div class="info-badges">
+                <span class="meta-pill" id="info-bpm">-- BPM</span>
+                <span class="meta-pill meta-pill-subtle" id="info-lyrics-badge">Synced</span>
+                <button type="button" class="pip-toggle-btn" id="pip-toggle-btn" aria-pressed="false" title="Toggle YouTube mini PIP video preview">
+                  <svg class="icon-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <rect x="2" y="4" width="20" height="16" rx="3"></rect>
+                    <rect x="11" y="11" width="8" height="6" rx="1.5"></rect>
+                  </svg>
+                  <span>PIP</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- CARD 2: Audio Visualizer (Auto-selected per track, zero switcher) -->
+        <section class="widget-card liquid-glass card-visualizer" id="card-visualizer" data-card-id="visualizer" aria-label="Audio Visualizer">
+          <div class="card-chrome">
+            <span class="card-label" id="viz-label">Visualizer</span>
+          </div>
+
+          <div class="card-body viz-body">
+            <canvas class="viz-canvas" id="viz-canvas" aria-label="Beat-reactive audio visualizer"></canvas>
+          </div>
+        </section>
+
+        <!-- CARD 3: Synced Lyrics -->
+        <section class="widget-card liquid-glass card-lyrics" id="card-lyrics" data-card-id="lyrics" aria-label="Synced Lyrics">
+          <div class="card-chrome">
+            <span class="card-label">Lyrics</span>
+          </div>
+
+          <div class="card-body lyrics-body">
+            <div class="lyrics-spotlight" id="lyrics-spotlight" aria-live="off">
+              <p class="spotlight-active" id="spotlight-active">Press play to begin</p>
+              <p class="spotlight-next" id="spotlight-next"></p>
+            </div>
+            <div class="lyrics-scroll" id="lyrics-scroll" role="list" aria-label="Synchronized lyrics lines"></div>
+          </div>
+        </section>
+
+        <!-- CARD 4: Playlist Queue -->
+        <section class="widget-card liquid-glass card-queue" id="card-queue" data-card-id="queue" aria-label="Playlist Queue">
+          <div class="card-chrome">
+            <span class="card-label">Queue</span>
+            <div class="card-tools">
+              <span class="queue-count" id="queue-count">0 tracks</span>
+            </div>
+          </div>
+
+          <div class="card-body queue-body">
+            <div class="queue-compact" id="queue-compact">
+              <div class="upnext-eyebrow">Up Next</div>
+              <button type="button" class="upnext-btn" id="upnext-btn">
+                <img class="upnext-thumb" id="upnext-thumb" alt="" decoding="async">
+                <div class="upnext-meta">
+                  <span class="upnext-title" id="upnext-title">—</span>
+                  <span class="upnext-artist" id="upnext-artist"></span>
+                </div>
+              </button>
+              <div class="upnext-now" id="upnext-now">Now: —</div>
+            </div>
+            <ul class="queue-list" id="queue-list" aria-label="Playlist tracks"></ul>
+          </div>
+        </section>
+
+        <!-- CARD 5: Playback Controls -->
+        <section class="widget-card liquid-glass card-player" id="card-player" data-card-id="player" aria-label="Playback Controls">
+          <div class="card-chrome">
+            <span class="card-label">Playback</span>
+          </div>
+
+          <div class="card-body player-body">
+            <div class="transport-row">
+              <div class="transport-buttons">
+                <button type="button" class="ctrl-btn" id="prev-btn" aria-label="Previous track" title="Previous track (P)">
+                  <svg class="icon" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                    <path d="M6 6h2v12H6V6zm3.5 6 8.5 6V6l-8.5 6z"></path>
+                  </svg>
+                </button>
+
+                <button type="button" class="ctrl-btn ctrl-play" id="play-btn" aria-label="Play" title="Play / Pause (Space)">
+                  <svg class="icon-play" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                    <path d="M8 5.14v13.72a1 1 0 0 0 1.53.85l11-6.86a1 1 0 0 0 0-1.7l-11-6.86A1 1 0 0 0 8 5.14z"></path>
+                  </svg>
+                  <svg class="icon-pause" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                    <rect x="6" y="5" width="4" height="14" rx="1.2"></rect>
+                    <rect x="14" y="5" width="4" height="14" rx="1.2"></rect>
+                  </svg>
+                </button>
+
+                <button type="button" class="ctrl-btn" id="next-btn" aria-label="Next track" title="Next track (N)">
+                  <svg class="icon" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                    <path d="M16 6h2v12h-2V6zM6 18l8.5-6L6 6v12z"></path>
+                  </svg>
+                </button>
+              </div>
+
+              <div class="scrubber-wrap">
+                <span class="time-readout" id="time-current">0:00</span>
+                <div class="slider-shell scrubber-shell" id="scrubber-shell">
+                  <div class="slider-track">
+                    <div class="slider-fill" id="seek-fill"></div>
+                  </div>
+                  <input type="range" class="glass-range" id="seek-slider" min="0" max="100" step="0.1" value="0" aria-label="Playback position">
+                </div>
+                <span class="time-readout" id="time-duration">0:00</span>
+              </div>
+
+              <div class="volume-wrap">
+                <button type="button" class="ctrl-btn ctrl-vol" id="mute-btn" aria-label="Mute" title="Mute / Unmute (M)">
+                  <svg class="icon-vol-on" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon>
+                    <path d="M15.54 8.46a5 5 0 0 1 0 7.07"></path>
+                    <path d="M19.07 4.93a10 10 0 0 1 0 14.14"></path>
+                  </svg>
+                  <svg class="icon-vol-off" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon>
+                    <line x1="23" y1="9" x2="17" y2="15"></line>
+                    <line x1="17" y1="9" x2="23" y2="15"></line>
+                  </svg>
+                </button>
+                <div class="slider-shell volume-shell">
+                  <div class="slider-track">
+                    <div class="slider-fill" id="volume-fill"></div>
+                  </div>
+                  <input type="range" class="glass-range" id="volume-slider" min="0" max="100" step="1" value="80" aria-label="Volume">
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- CARD 6: Date & Time -->
+        <section class="widget-card liquid-glass card-clock" id="card-clock" data-card-id="clock" aria-label="Date and Time">
+          <div class="card-chrome">
+            <span class="card-label">Clock</span>
+          </div>
+
+          <div class="card-body clock-body">
+            <div class="clock-time-wrap">
+              <span class="clock-hm" id="clock-hm">--:--</span><span class="clock-sec" id="clock-sec">:00</span>
+            </div>
+            <div class="clock-date-wrap">
+              <span class="clock-weekday" id="clock-weekday">---</span>
+              <span class="clock-date" id="clock-date">--- --, ----</span>
+            </div>
+          </div>
+        </section>
+      </div>
+    </main>
+  </div>
+
+  <!-- Fixed overlay status toast -->
+  <div class="toast-banner" id="toast-banner" role="status" aria-live="polite" hidden></div>
+</body>
+</html>

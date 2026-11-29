@@ -1,0 +1,7 @@
+.git
+.env
+.env.*
+data/
+*.md
+docker-compose.yml
+compose.service.yml

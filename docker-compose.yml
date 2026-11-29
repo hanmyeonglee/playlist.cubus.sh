@@ -1,0 +1,30 @@
+services:
+  playlist:
+    extends:
+      file: ./compose.service.yml
+      service: playlist
+    ports:
+      - "127.0.0.1:8099:8080"
+    environment:
+      DATABASE_URL: "postgresql://playlist:playlist@postgres:5432/playlist?sslmode=disable"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  postgres:
+    image: postgres:18.7-alpine3.24
+    environment:
+      POSTGRES_USER: playlist
+      POSTGRES_PASSWORD: playlist
+      POSTGRES_DB: playlist
+    volumes:
+      - local-pg-data:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "playlist", "-d", "playlist"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+volumes:
+  playlist-data:
+  local-pg-data:

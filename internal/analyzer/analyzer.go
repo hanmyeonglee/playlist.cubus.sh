@@ -1,0 +1,552 @@
+package analyzer
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"math"
+	"net/http"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"sync"
+	"time"
+
+	"cubus.sh/playlist/internal/db"
+)
+
+var ytIDPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{11}$`)
+
+// ExtractYouTubeID validates and extracts an 11-char YouTube video ID from a URL or bare ID.
+func ExtractYouTubeID(raw string) (string, error) {
+	s := strings.TrimSpace(raw)
+	if ytIDPattern.MatchString(s) {
+		return s, nil
+	}
+	u, err := url.Parse(s)
+	if err != nil {
+		return "", errors.New("invalid YouTube URL")
+	}
+	host := strings.ToLower(strings.TrimPrefix(u.Hostname(), "www."))
+	switch host {
+	case "youtube.com", "m.youtube.com", "music.youtube.com", "youtube-nocookie.com":
+		if v := u.Query().Get("v"); ytIDPattern.MatchString(v) {
+			return v, nil
+		}
+		parts := strings.Split(strings.Trim(u.Path, "/"), "/")
+		if len(parts) >= 2 && (parts[0] == "embed" || parts[0] == "shorts" || parts[0] == "v") && ytIDPattern.MatchString(parts[1]) {
+			return parts[1], nil
+		}
+	case "youtu.be":
+		id := strings.Trim(u.Path, "/")
+		if ytIDPattern.MatchString(id) {
+			return id, nil
+		}
+	}
+	return "", errors.New("unsupported YouTube URL or invalid video ID")
+}
+
+type Worker struct {
+	store      *db.Store
+	dataDir    string
+	scriptsDir string
+	logger     *slog.Logger
+	queue      chan string
+	stopCh     chan struct{}
+	wg         sync.WaitGroup
+}
+
+func NewWorker(store *db.Store, dataDir, scriptsDir string, logger *slog.Logger) *Worker {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	w := &Worker{
+		store:      store,
+		dataDir:    dataDir,
+		scriptsDir: scriptsDir,
+		logger:     logger,
+		queue:      make(chan string, 64),
+		stopCh:     make(chan struct{}),
+	}
+	w.wg.Add(1)
+	go w.loop()
+	return w
+}
+
+func (w *Worker) Enqueue(trackID string) {
+	select {
+	case w.queue <- trackID:
+	default:
+		w.logger.Warn("analyzer queue full, dropping enqueue", "track_id", trackID)
+	}
+}
+
+func (w *Worker) Close() {
+	close(w.stopCh)
+	w.wg.Wait()
+}
+
+func (w *Worker) loop() {
+	defer w.wg.Done()
+	for {
+		select {
+		case <-w.stopCh:
+			return
+		case id := <-w.queue:
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+			if err := w.processTrack(ctx, id); err != nil {
+				w.logger.Error("track analysis failed", "track_id", id, "err", err)
+				_ = w.store.SetTrackStatus(context.Background(), id, "failed", err.Error())
+			}
+			cancel()
+		}
+	}
+}
+
+type ytMetadata struct {
+	Title    string  `json:"title"`
+	Artist   string  `json:"artist"`
+	Track    string  `json:"track"`
+	Uploader string  `json:"uploader"`
+	Channel  string  `json:"channel"`
+	Duration float64 `json:"duration"`
+}
+
+type AudioAnalysis struct {
+	FPS   int       `json:"fps"`
+	Bass  []float64 `json:"bass"`
+	Mid   []float64 `json:"mid"`
+	High  []float64 `json:"high"`
+	Peaks []float64 `json:"peaks"`
+	Beats []float64 `json:"beats"`
+}
+
+func (w *Worker) processTrack(ctx context.Context, trackID string) error {
+	track, err := w.store.GetTrack(ctx, trackID, false)
+	if err != nil || track == nil {
+		return fmt.Errorf("load track %s: %w", trackID, err)
+	}
+	if err := w.store.SetTrackStatus(ctx, trackID, "analyzing", ""); err != nil {
+		return err
+	}
+
+	ytURL := "https://www.youtube.com/watch?v=" + track.YouTubeID
+
+	// 1. Fetch YouTube metadata via yt-dlp (guarded)
+	meta, err := fetchYouTubeMeta(ctx, ytURL)
+	if err != nil {
+		return fmt.Errorf("yt-dlp metadata: %w", err)
+	}
+	title, artist := cleanTitleArtist(meta)
+	durSec := int(math.Round(meta.Duration))
+	if durSec <= 0 {
+		durSec = 180
+	}
+
+	// 2. Stream audio in-memory via yt-dlp | ffmpeg (0 bytes audio stored on disk!)
+	analysis, bpm, percussionRatio, err := analyzeAudioInMemory(ctx, ytURL, durSec)
+	if err != nil {
+		w.logger.Warn("in-memory audio DSP fallback", "track_id", trackID, "err", err)
+		analysis, bpm, percussionRatio = syntheticFallbackAnalysis(durSec)
+	}
+
+	// 3. Fetch lyrics from LRCLIB & check duration drift
+	lyricsType, lyricsLRC, lyricsPlain, syncStatus := fetchLRCLIBLyrics(ctx, title, artist, durSec)
+
+	// 4. Auto-select 1 of 5 visualizer modes based on audio features
+	vizMode := chooseVisualizerMode(lyricsType, bpm, percussionRatio)
+
+	// 5. Run Python backdrop pipeline (Wallhaven + optional Pixabay + depth-blur WebP + 8x5 layout)
+	outWebp := filepath.Join(w.dataDir, "backdrops", trackID+".webp")
+	_ = os.MkdirAll(filepath.Dir(outWebp), 0o755)
+	bpRes := w.runBackdropScript(ctx, title, artist, bpm, vizMode, lyricsType != "none", outWebp)
+
+	analysisRaw, _ := json.Marshal(analysis)
+	updated := *track
+	updated.Title = title
+	updated.Artist = artist
+	updated.DurationSec = durSec
+	updated.ThumbnailURL = fmt.Sprintf("https://i.ytimg.com/vi/%s/hqdefault.jpg", track.YouTubeID)
+	updated.BPM = bpm
+	updated.VisualizerMode = vizMode
+	updated.LyricsType = lyricsType
+	updated.LyricsLRC = lyricsLRC
+	updated.LyricsPlain = lyricsPlain
+	updated.LyricsOffsetMS = 0
+	updated.LyricsSyncStatus = syncStatus
+	updated.Analysis = analysisRaw
+	updated.Palette = bpRes.Palette
+	updated.BackdropURL = bpRes.BackdropURL
+	updated.BackdropStyle = bpRes.Style
+	updated.BackdropSource = bpRes.Source
+	updated.BackdropCandidates = bpRes.Candidates
+	updated.SubjectGrid = bpRes.SubjectGrid
+	updated.Layout = bpRes.Layout
+
+	return w.store.SaveTrackAnalysis(ctx, updated)
+}
+
+func fetchYouTubeMeta(ctx context.Context, ytURL string) (ytMetadata, error) {
+	cmd := exec.CommandContext(ctx, "yt-dlp",
+		"--ignore-config", "--no-exec", "--no-playlist",
+		"--match-filter", "!is_live & duration<=1200",
+		"--dump-single-json", "--no-warnings",
+		ytURL,
+	)
+	var out, errBuf bytes.Buffer
+	cmd.Stdout = &out
+	cmd.Stderr = &errBuf
+	if err := cmd.Run(); err != nil {
+		return ytMetadata{}, fmt.Errorf("%w: %s", err, strings.TrimSpace(errBuf.String()))
+	}
+	var m ytMetadata
+	if err := json.Unmarshal(out.Bytes(), &m); err != nil {
+		return ytMetadata{}, err
+	}
+	return m, nil
+}
+
+func cleanTitleArtist(m ytMetadata) (string, string) {
+	title := strings.TrimSpace(m.Track)
+	artist := strings.TrimSpace(m.Artist)
+	if title != "" && artist != "" {
+		return title, artist
+	}
+	raw := strings.TrimSpace(m.Title)
+	if parts := strings.SplitN(raw, " - ", 2); len(parts) == 2 {
+		if artist == "" {
+			artist = strings.TrimSpace(parts[0])
+		}
+		if title == "" {
+			title = strings.TrimSpace(parts[1])
+		}
+	}
+	if title == "" {
+		title = raw
+	}
+	if artist == "" {
+		artist = strings.TrimSuffix(strings.TrimSpace(m.Channel), " - Topic")
+		if artist == "" {
+			artist = strings.TrimSpace(m.Uploader)
+		}
+	}
+	// Strip common YouTube suffixes
+	for _, suf := range []string{"[Official Lyric Video]", "(Official Audio)", "[Official Video]", "(Official Video)", "(Audio)"} {
+		title = strings.TrimSpace(strings.ReplaceAll(title, suf, ""))
+	}
+	return title, artist
+}
+
+// analyzeAudioInMemory pipes yt-dlp bestaudio -> ffmpeg mono 22050Hz f32le PCM and computes 20fps 3-band energy.
+func analyzeAudioInMemory(ctx context.Context, ytURL string, durSec int) (AudioAnalysis, float64, float64, error) {
+	const sampleRate = 22050
+	const fps = 20
+	samplesPerFrame := sampleRate / fps // 1102
+
+	ytCmd := exec.CommandContext(ctx, "yt-dlp",
+		"--ignore-config", "--no-exec", "--no-playlist",
+		"--max-filesize", "150M",
+		"--match-filter", "!is_live & duration<=1200",
+		"-f", "bestaudio/best", "-o", "-", ytURL,
+	)
+	ffCmd := exec.CommandContext(ctx, "ffmpeg",
+		"-v", "error", "-i", "pipe:0",
+		"-ac", "1", "-ar", fmt.Sprintf("%d", sampleRate),
+		"-f", "f32le", "pipe:1",
+	)
+
+	pr, pw := io.Pipe()
+	ytCmd.Stdout = pw
+	ffCmd.Stdin = pr
+
+	var pcmOut bytes.Buffer
+	ffCmd.Stdout = &pcmOut
+
+	if err := ffCmd.Start(); err != nil {
+		return AudioAnalysis{}, 0, 0, err
+	}
+	if err := ytCmd.Start(); err != nil {
+		_ = ffCmd.Process.Kill()
+		return AudioAnalysis{}, 0, 0, err
+	}
+
+	go func() {
+		_ = ytCmd.Wait()
+		_ = pw.Close()
+	}()
+	if err := ffCmd.Wait(); err != nil && pcmOut.Len() == 0 {
+		return AudioAnalysis{}, 0, 0, err
+	}
+
+	raw := pcmOut.Bytes()
+	totalSamples := len(raw) / 4
+	if totalSamples < samplesPerFrame*5 {
+		return AudioAnalysis{}, 0, 0, errors.New("PCM stream too short")
+	}
+
+	samples := make([]float64, totalSamples)
+	for i := 0; i < totalSamples; i++ {
+		bits := binary.LittleEndian.Uint32(raw[i*4 : i*4+4])
+		samples[i] = float64(math.Float32frombits(bits))
+	}
+
+	numFrames := totalSamples / samplesPerFrame
+	bass := make([]float64, numFrames)
+	mid := make([]float64, numFrames)
+	high := make([]float64, numFrames)
+	peaks := make([]float64, numFrames)
+
+	// Fast 1st-order IIR 3-band splitter: low-pass @ 250Hz, band-pass @ 250-2200Hz, high-pass @ 2200Hz
+	alphaLow := 1.0 - math.Exp(-2.0*math.Pi*250.0/sampleRate)
+	alphaMid := 1.0 - math.Exp(-2.0*math.Pi*2200.0/sampleRate)
+	var lpLow, lpMid float64
+	var maxB, maxM, maxH, maxP float64
+
+	for f := 0; f < numFrames; f++ {
+		var sb, sm, sh, pk float64
+		base := f * samplesPerFrame
+		for i := 0; i < samplesPerFrame; i++ {
+			x := samples[base+i]
+			lpLow += alphaLow * (x - lpLow)
+			lpMid += alphaMid * (x - lpMid)
+			bVal := lpLow
+			mVal := lpMid - lpLow
+			hVal := x - lpMid
+			sb += bVal * bVal
+			sm += mVal * mVal
+			sh += hVal * hVal
+			if ax := math.Abs(x); ax > pk {
+				pk = ax
+			}
+		}
+		n := float64(samplesPerFrame)
+		bass[f] = math.Sqrt(sb / n)
+		mid[f] = math.Sqrt(sm / n)
+		high[f] = math.Sqrt(sh / n)
+		peaks[f] = pk
+		if bass[f] > maxB {
+			maxB = bass[f]
+		}
+		if mid[f] > maxM {
+			maxM = mid[f]
+		}
+		if high[f] > maxH {
+			maxH = high[f]
+		}
+		if peaks[f] > maxP {
+			maxP = peaks[f]
+		}
+	}
+
+	norm := func(arr []float64, mx float64) {
+		if mx <= 1e-6 {
+			return
+		}
+		for i := range arr {
+			v := math.Pow(arr[i]/mx, 0.72)
+			arr[i] = math.Round(math.Min(1, math.Max(0, v))*1000) / 1000
+		}
+	}
+	norm(bass, maxB)
+	norm(mid, maxM)
+	norm(high, maxH)
+	norm(peaks, maxP)
+
+	// Onset detection on bass+mid flux -> beats + BPM estimate
+	beats := make([]float64, 0, durSec*2)
+	var fluxSum float64
+	lastBeat := -0.4
+	for f := 1; f < numFrames; f++ {
+		flux := math.Max(0, bass[f]-bass[f-1]) + 0.5*math.Max(0, mid[f]-mid[f-1])
+		fluxSum += flux
+		tSec := float64(f) / float64(fps)
+		if flux > 0.16 && tSec-lastBeat >= 0.30 {
+			beats = append(beats, math.Round(tSec*1000)/1000)
+			lastBeat = tSec
+		}
+	}
+
+	bpm := 120.0
+	if len(beats) >= 8 {
+		avgInterval := (beats[len(beats)-1] - beats[0]) / float64(len(beats)-1)
+		if avgInterval > 0.25 && avgInterval < 1.5 {
+			bpm = math.Round(60.0 / avgInterval)
+			for bpm < 75 {
+				bpm *= 2
+			}
+			for bpm > 175 {
+				bpm /= 2
+			}
+		}
+	}
+	percussionRatio := fluxSum / math.Max(1, float64(numFrames))
+
+	return AudioAnalysis{
+		FPS:   fps,
+		Bass:  bass,
+		Mid:   mid,
+		High:  high,
+		Peaks: peaks,
+		Beats: beats,
+	}, bpm, percussionRatio, nil
+}
+
+func syntheticFallbackAnalysis(durSec int) (AudioAnalysis, float64, float64) {
+	const fps = 20
+	n := durSec * fps
+	bass := make([]float64, n)
+	mid := make([]float64, n)
+	high := make([]float64, n)
+	peaks := make([]float64, n)
+	beats := make([]float64, 0, durSec*2)
+	for i := 0; i < n; i++ {
+		t := float64(i) / fps
+		bass[i] = math.Round((0.35+0.3*math.Sin(t*4.0))*1000) / 1000
+		mid[i] = math.Round((0.3+0.25*math.Cos(t*3.1))*1000) / 1000
+		high[i] = math.Round((0.25+0.2*math.Sin(t*6.2))*1000) / 1000
+		peaks[i] = math.Max(bass[i], math.Max(mid[i], high[i]))
+	}
+	for t := 0.0; t < float64(durSec); t += 0.5 {
+		beats = append(beats, math.Round(t*1000)/1000)
+	}
+	return AudioAnalysis{FPS: fps, Bass: bass, Mid: mid, High: high, Peaks: peaks, Beats: beats}, 120, 0.08
+}
+
+type lrclibResult struct {
+	Duration     float64 `json:"duration"`
+	Instrumental bool    `json:"instrumental"`
+	SyncedLyrics string  `json:"syncedLyrics"`
+	PlainLyrics  string  `json:"plainLyrics"`
+}
+
+func fetchLRCLIBLyrics(ctx context.Context, title, artist string, ytDurSec int) (string, string, string, string) {
+	client := &http.Client{Timeout: 8 * time.Second}
+	q := url.Values{}
+	q.Set("track_name", title)
+	if artist != "" {
+		q.Set("artist_name", artist)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://lrclib.net/api/get?"+q.Encode(), nil)
+	if err != nil {
+		return "none", "", "", "instrumental"
+	}
+	req.Header.Set("User-Agent", "playlist.cubus.sh/1.0")
+	resp, err := client.Do(req)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		if resp != nil {
+			resp.Body.Close()
+		}
+		return "none", "", "", "instrumental"
+	}
+	defer resp.Body.Close()
+	var res lrclibResult
+	if err := json.NewDecoder(resp.Body).Decode(&res); err != nil {
+		return "none", "", "", "instrumental"
+	}
+	if res.Instrumental {
+		return "none", "", "", "instrumental"
+	}
+	syncStatus := "aligned"
+	if res.Duration > 0 && math.Abs(res.Duration-float64(ytDurSec)) > 3.5 {
+		syncStatus = "needs_review"
+	}
+	if strings.TrimSpace(res.SyncedLyrics) != "" {
+		return "synced", res.SyncedLyrics, res.PlainLyrics, syncStatus
+	}
+	if strings.TrimSpace(res.PlainLyrics) != "" {
+		return "plain", "", res.PlainLyrics, "plain"
+	}
+	return "none", "", "", "instrumental"
+}
+
+func chooseVisualizerMode(lyricsType string, bpm, percussionRatio float64) string {
+	if lyricsType == "none" && bpm < 105 {
+		return "wave"
+	}
+	if percussionRatio >= 0.11 {
+		return "drums"
+	}
+	if bpm >= 145 {
+		return "beat"
+	}
+	if bpm < 95 {
+		return "wave"
+	}
+	return "orb"
+}
+
+type backdropResult struct {
+	BackdropURL string          `json:"backdrop_url"`
+	Style       string          `json:"backdrop_style"`
+	Source      string          `json:"backdrop_source"`
+	Palette     json.RawMessage `json:"palette"`
+	Candidates  json.RawMessage `json:"backdrop_candidates"`
+	SubjectGrid json.RawMessage `json:"subject_grid"`
+	Layout      json.RawMessage `json:"layout"`
+}
+
+func (w *Worker) runBackdropScript(ctx context.Context, title, artist string, bpm float64, vizMode string, hasLyrics bool, outWebp string) backdropResult {
+	fallback := backdropResult{
+		BackdropURL: "",
+		Style:       "photo",
+		Palette:     json.RawMessage(`["#d92b4b","#f06a38","#3b1332","#ffb454"]`),
+		Candidates:  json.RawMessage(`[]`),
+		SubjectGrid: json.RawMessage(`[]`),
+		Layout:      defaultLayoutJSON(hasLyrics),
+	}
+
+	scriptPath := filepath.Join(w.scriptsDir, "analyze_backdrop.py")
+	if _, err := os.Stat(scriptPath); err != nil {
+		return fallback
+	}
+
+	args := []string{
+		scriptPath,
+		"--title", title,
+		"--artist", artist,
+		"--bpm", fmt.Sprintf("%.0f", bpm),
+		"--viz", vizMode,
+		"--out", outWebp,
+	}
+	if hasLyrics {
+		args = append(args, "--has-lyrics")
+	}
+	cmd := exec.CommandContext(ctx, "python3", args...)
+	var out, errBuf bytes.Buffer
+	cmd.Stdout = &out
+	cmd.Stderr = &errBuf
+	if err := cmd.Run(); err != nil {
+		w.logger.Warn("backdrop script fallback", "err", err, "stderr", strings.TrimSpace(errBuf.String()))
+		return fallback
+	}
+	var parsed backdropResult
+	if err := json.Unmarshal(out.Bytes(), &parsed); err != nil || len(parsed.Layout) == 0 {
+		return fallback
+	}
+	parsed.BackdropURL = "/backdrops/" + filepath.Base(outWebp)
+	if len(parsed.Palette) == 0 {
+		parsed.Palette = fallback.Palette
+	}
+	if len(parsed.Candidates) == 0 {
+		parsed.Candidates = fallback.Candidates
+	}
+	if len(parsed.SubjectGrid) == 0 {
+		parsed.SubjectGrid = fallback.SubjectGrid
+	}
+	return parsed
+}
+
+func defaultLayoutJSON(hasLyrics bool) json.RawMessage {
+	if hasLyrics {
+		return json.RawMessage(`{"info":{"x":0,"y":0,"w":2,"h":2},"queue":{"x":0,"y":2,"w":2,"h":3},"visualizer":{"x":6,"y":0,"w":2,"h":2},"lyrics":{"x":5,"y":2,"w":3,"h":3},"player":{"x":2,"y":4,"w":3,"h":1},"clock":{"x":2,"y":0,"w":2,"h":1}}`)
+	}
+	return json.RawMessage(`{"info":{"x":0,"y":0,"w":2,"h":1},"queue":{"x":0,"y":1,"w":1,"h":2},"visualizer":{"x":6,"y":1,"w":2,"h":1},"player":{"x":0,"y":4,"w":3,"h":1},"clock":{"x":6,"y":0,"w":2,"h":1}}`)
+}
