@@ -197,6 +197,7 @@ func (w *Worker) processTrack(ctx context.Context, trackID string) error {
 func fetchYouTubeMeta(ctx context.Context, ytURL string) (ytMetadata, error) {
 	cmd := exec.CommandContext(ctx, "yt-dlp",
 		"--ignore-config", "--no-exec", "--no-playlist",
+		"--js-runtimes", "node",
 		"--match-filter", "!is_live & duration<=1200",
 		"--dump-single-json", "--no-warnings",
 		ytURL,
@@ -253,6 +254,7 @@ func analyzeAudioInMemory(ctx context.Context, ytURL string, durSec int) (AudioA
 
 	ytCmd := exec.CommandContext(ctx, "yt-dlp",
 		"--ignore-config", "--no-exec", "--no-playlist",
+		"--js-runtimes", "node",
 		"--max-filesize", "150M",
 		"--match-filter", "!is_live & duration<=1200",
 		"-f", "bestaudio/best", "-o", "-", ytURL,
