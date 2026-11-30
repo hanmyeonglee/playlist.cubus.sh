@@ -817,18 +817,24 @@ input:focus-visible,
 }
 
 .viz-body {
+  position: relative;
+  flex: 1 1 0;
   padding: 0;
   width: 100%;
   height: 100%;
-  display: flex;
-  align-items: stretch;
-  justify-content: stretch;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  display: block;
 }
 
 .viz-canvas {
+  position: absolute;
+  inset: 0;
   width: 100%;
   height: 100%;
   display: block;
+  overflow: hidden;
 }
 
 .viz-switcher {

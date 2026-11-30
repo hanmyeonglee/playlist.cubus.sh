@@ -165,7 +165,7 @@ export class AudioVisualizer {
         const prevW = this.width;
         const prevH = this.height;
         this._syncSize();
-        if (Math.abs(this.width - prevW) > 4 || Math.abs(this.height - prevH) > 4) {
+        if (this.width !== prevW || this.height !== prevH) {
           this._rebuildScene();
         }
       });
@@ -208,12 +208,19 @@ export class AudioVisualizer {
 
   _syncSize() {
     const parent = this.svg.parentElement || this.svg;
-    const rect = parent.getBoundingClientRect();
-    const w = Math.max(120, Math.round(rect.width || 320));
-    const h = Math.max(90, Math.round(rect.height || 200));
+    let w = parent.clientWidth;
+    let h = parent.clientHeight;
+    if (!w || !h) {
+      const rect = parent.getBoundingClientRect();
+      w = rect.width;
+      h = rect.height;
+    }
+    w = Math.max(100, Math.round(w || 320));
+    h = Math.max(80, Math.round(h || 200));
     this.width = w;
     this.height = h;
     this.svg.setAttribute("viewBox", `0 0 ${w} ${h}`);
+    this.svg.setAttribute("overflow", "hidden");
   }
 
   _updatePaletteStops() {
@@ -306,16 +313,20 @@ export class AudioVisualizer {
     this.svg.appendChild(defs);
     this._nodes = {};
 
-    const topPad = h <= 160 ? 22 : 30;
-    const availH = Math.max(48, h - topPad - 10);
+    const padX = Math.max(16, Math.round(w * 0.08));
+    const topPad = Math.max(30, Math.round(h * 0.16));
+    const botPad = Math.max(14, Math.round(h * 0.09));
+    const availW = Math.max(40, w - padX * 2);
+    const availH = Math.max(40, h - topPad - botPad);
     const cx = w * 0.5;
     const cy = topPad + availH * 0.5;
-    const minDim = Math.min(w - 24, availH);
+    const minDim = Math.min(availW, availH);
 
     if (this.mode === "orb") {
       const count = w <= 205 ? 28 : 36;
-      const innerR = minDim * 0.24;
-      const barW = Math.max(2.2, Math.min(5, ((2 * Math.PI * innerR) / count) * 0.54));
+      const innerR = minDim * 0.21;
+      const barW = Math.max(2.0, Math.min(4.8, ((2 * Math.PI * innerR) / count) * 0.54));
+      const maxOuterR = Math.max(innerR * 1.15 + 6, minDim * 0.45 - barW * 0.5);
       const group = svgEl("g", {
         "stroke-linecap": "round",
         "stroke-width": barW.toFixed(2),
@@ -334,21 +345,23 @@ export class AudioVisualizer {
       }
       this.svg.appendChild(group);
       this._nodes.radialLines = lines;
-      this._nodes.radialGeom = { cx, cy, innerR, maxLen: Math.max(12, minDim * 0.48 - innerR) };
+      this._nodes.radialGeom = { cx, cy, innerR, maxLen: Math.max(8, maxOuterR - innerR * 1.1) };
     } else if (this.mode === "drums") {
-      const padX = Math.max(16, w * 0.08);
-      const usableW = Math.max(60, w - padX * 2);
-      const midY = topPad + availH * 0.46;
-      const halfMaxH = Math.max(16, availH * 0.36);
-      const zoneGap = w <= 205 ? 8 : Math.max(14, usableW * 0.06);
+      const usableW = availW;
+      const showLabels = w > 205 && availH >= 88;
+      const labelSpace = showLabels ? 18 : 0;
+      const meterH = Math.max(28, availH - labelSpace);
+      const midY = topPad + meterH * 0.5;
+      const halfMaxH = Math.max(10, meterH * 0.43 - 5);
+      const zoneGap = w <= 205 ? 8 : Math.max(12, usableW * 0.06);
       const zoneW = (usableW - zoneGap * 2) / 3;
       const barSlot = zoneW / 5;
-      const barW = Math.max(2.6, Math.min(8, barSlot * 0.58));
+      const barW = Math.max(2.4, Math.min(8, barSlot * 0.58));
 
       const kickRing = svgEl("ellipse", {
         cx,
         cy: midY,
-        rx: usableW * 0.2,
+        rx: usableW * 0.18,
         ry: halfMaxH * 0.35,
         fill: "none",
         stroke: c0,
@@ -406,10 +419,10 @@ export class AudioVisualizer {
           topCaps.push(tc);
           botCaps.push(bc);
         }
-        if (w > 205 && availH >= 96) {
+        if (showLabels) {
           const txt = svgEl("text", {
             x: (zx + zoneW * 0.5).toFixed(1),
-            y: (midY + halfMaxH + 17).toFixed(1),
+            y: (topPad + meterH + 13).toFixed(1),
             "text-anchor": "middle",
             "font-size": "9.5",
             "font-weight": "600",
@@ -429,7 +442,7 @@ export class AudioVisualizer {
       this._nodes.drumLabels = labelEls.length >= 2 ? labelEls : null;
       this._nodes.drumGeom = { midY, halfMaxH, usableW };
     } else if (this.mode === "beat") {
-      const trackR = minDim * 0.34;
+      const trackR = minDim * 0.30;
       const beatRing = svgEl("circle", {
         cx,
         cy,
@@ -475,7 +488,7 @@ export class AudioVisualizer {
         const node = svgEl("circle", {
           cx: (cx + Math.cos(theta) * trackR).toFixed(1),
           cy: (cy + Math.sin(theta) * trackR).toFixed(1),
-          r: b === 0 ? "6.5" : "4.8",
+          r: b === 0 ? "5.5" : "4.2",
           fill: b === 0 ? c3 : "rgba(255,255,255,0.35)",
         });
         this.svg.appendChild(node);
@@ -512,12 +525,11 @@ export class AudioVisualizer {
       }
       this._nodes.waveFills = waveFills;
       this._nodes.waveStrokes = waveStrokes;
-      this._nodes.waveGeom = { w, midY: cy, availH };
+      this._nodes.waveGeom = { padX, availW, midY: cy, availH };
     } else {
-      const padX = Math.max(12, w * 0.06);
-      const usableW = Math.max(48, w - padX * 2);
-      const baseY = h - 14;
-      const usableH = Math.max(30, baseY - topPad - 8);
+      const usableW = availW;
+      const baseY = h - botPad;
+      const usableH = Math.max(24, availH - 12);
       const count = w <= 205 ? 16 : 28;
       const slotW = usableW / count;
       const barW = Math.max(3, Math.min(9, slotW * 0.6));
@@ -550,6 +562,13 @@ export class AudioVisualizer {
   }
 
   render(energy, dtSec, isPlaying) {
+    const parent = this.svg.parentElement || this.svg;
+    const cw = Math.round(parent.clientWidth || 0);
+    const ch = Math.round(parent.clientHeight || 0);
+    if (cw >= 100 && ch >= 80 && (cw !== this.width || ch !== this.height)) {
+      this._syncSize();
+      this._rebuildScene();
+    }
     const dt = Math.min(0.05, Math.max(0.001, dtSec));
     const smoothBand = (cur, target) => {
       const rate = target > cur ? 1 - Math.exp(-dt * 22) : 1 - Math.exp(-dt * 9);
@@ -682,7 +701,7 @@ export class AudioVisualizer {
     this._beatPulseAge = Math.min(1, this._beatPulseAge + dt * 1.6);
 
     const p = this._beatPulseAge;
-    this._nodes.beatRing.setAttribute("r", (g.trackR + p * g.minDim * 0.16).toFixed(1));
+    this._nodes.beatRing.setAttribute("r", (g.trackR + p * g.minDim * 0.13).toFixed(1));
     this._nodes.beatRing.setAttribute("opacity", ((1 - p) * 0.65).toFixed(2));
 
     const startA = -Math.PI * 0.5 + (beatInBar / 4) * Math.PI * 2;
@@ -698,13 +717,13 @@ export class AudioVisualizer {
     const [c0, , , c3] = this.palette;
     this._nodes.beatNodes.forEach((node, b) => {
       const active = b === beatInBar && isPlaying;
-      const baseR = b === 0 ? 6.5 : 4.8;
-      node.setAttribute("r", (baseR + (active ? beat * 5.2 : 0)).toFixed(1));
+      const baseR = b === 0 ? 5.5 : 4.2;
+      node.setAttribute("r", (baseR + (active ? beat * 3.8 : 0)).toFixed(1));
       node.setAttribute("fill", active ? "#ffffff" : b === 0 ? c3 : c0);
       node.setAttribute("opacity", active ? "1" : b === 0 ? "0.65" : "0.38");
     });
 
-    const barW = g.minDim * (0.2 + beat * 0.15 + bass * 0.06);
+    const barW = g.minDim * (0.2 + beat * 0.14 + bass * 0.06);
     this._nodes.beatCenterBar.setAttribute("x", (g.cx - barW * 0.5).toFixed(1));
     this._nodes.beatCenterBar.setAttribute("width", barW.toFixed(1));
   }
@@ -720,22 +739,24 @@ export class AudioVisualizer {
       { freq: 2.1, speed: 1.25, amp: 0.17 * (0.28 + bass * 0.65 + beat * 0.24), off: 0.7 },
     ];
     const steps = 32;
+    const x0 = g.padX;
+    const xEnd = g.padX + g.availW;
     configs.forEach((cfg, idx) => {
       let d = "";
       for (let i = 0; i <= steps; i += 1) {
         const u = i / steps;
-        const x = u * g.w;
+        const x = x0 + u * g.availW;
         const env = Math.sin(u * Math.PI);
         const env2 = env * env;
         const val =
           Math.sin(u * Math.PI * 2 * cfg.freq + this.phase * cfg.speed + cfg.off) +
           0.4 * Math.sin(u * Math.PI * 4.1 * cfg.freq - this.phase * 1.5 + cfg.off);
-        const y = g.midY + Math.max(-g.availH * 0.45, Math.min(g.availH * 0.45, val * g.availH * cfg.amp * env2));
+        const y = g.midY + Math.max(-g.availH * 0.42, Math.min(g.availH * 0.42, val * g.availH * cfg.amp * env2));
         d += (i === 0 ? "M " : " L ") + `${x.toFixed(1)} ${y.toFixed(1)}`;
       }
       this._nodes.waveStrokes[idx].setAttribute("d", d);
       if (idx < 3) {
-        this._nodes.waveFills[idx].setAttribute("d", `${d} L ${g.w.toFixed(1)} ${g.midY.toFixed(1)} L 0 ${g.midY.toFixed(1)} Z`);
+        this._nodes.waveFills[idx].setAttribute("d", `${d} L ${xEnd.toFixed(1)} ${g.midY.toFixed(1)} L ${x0.toFixed(1)} ${g.midY.toFixed(1)} Z`);
       }
     });
   }
