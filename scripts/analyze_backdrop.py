@@ -250,11 +250,18 @@ def main():
     ap.add_argument("--artist", default="")
     ap.add_argument("--bpm", type=float, default=120)
     ap.add_argument("--viz", default="orb")
+    ap.add_argument("--queries", default="")
     ap.add_argument("--has-lyrics", action="store_true")
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
 
     queries, pref_style = build_queries(args.title, args.artist, args.bpm, args.viz)
+    if args.queries.strip():
+        llm_qs = [q.strip() for q in args.queries.split("|") if q.strip()]
+        if llm_qs:
+            cat_primary = "010" if pref_style == "illustration" else "100"
+            cat_alt = "100" if cat_primary == "010" else "010"
+            queries = [(llm_qs[0], cat_primary), (llm_qs[0], cat_alt)] + [(q, cat_primary) for q in llm_qs[1:2]] + queries[:1]
     cands = fetch_candidates(queries, os.environ.get("PIXABAY_API_KEY", "").strip())
     if not cands:
         raise SystemExit("no backdrop candidates found")

@@ -150,7 +150,7 @@ func (w *Worker) processTrack(ctx context.Context, trackID string) error {
 	if err != nil {
 		return fmt.Errorf("yt-dlp metadata: %w", err)
 	}
-	title, artist := cleanTitleArtist(meta)
+	title, artist, llmQueries := w.extractMetadataWithLLM(ctx, meta)
 	durSec := int(math.Round(meta.Duration))
 	if durSec <= 0 {
 		durSec = 180
@@ -172,7 +172,7 @@ func (w *Worker) processTrack(ctx context.Context, trackID string) error {
 	// 5. Run Python backdrop pipeline (Wallhaven + optional Pixabay + depth-blur WebP + 8x5 layout)
 	outWebp := filepath.Join(w.dataDir, "backdrops", trackID+".webp")
 	_ = os.MkdirAll(filepath.Dir(outWebp), 0o755)
-	bpRes := w.runBackdropScript(ctx, title, artist, bpm, vizMode, lyricsType != "none", outWebp)
+	bpRes := w.runBackdropScript(ctx, title, artist, bpm, vizMode, lyricsType != "none", llmQueries, outWebp)
 
 	analysisRaw, _ := json.Marshal(analysis)
 	updated := *track
@@ -530,7 +530,41 @@ type backdropResult struct {
 	Layout      json.RawMessage `json:"layout"`
 }
 
-func (w *Worker) runBackdropScript(ctx context.Context, title, artist string, bpm float64, vizMode string, hasLyrics bool, outWebp string) backdropResult {
+type llmMetaResult struct {
+	Title           string   `json:"title"`
+	Artist          string   `json:"artist"`
+	BackdropQueries []string `json:"backdrop_queries"`
+}
+
+func (w *Worker) extractMetadataWithLLM(ctx context.Context, m ytMetadata) (string, string, []string) {
+	scriptPath := filepath.Join(w.scriptsDir, "extract_metadata.py")
+	if _, err := os.Stat(scriptPath); err == nil {
+		cmd := exec.CommandContext(ctx, "python3", scriptPath,
+			"--raw-title", m.Title,
+			"--channel", m.Channel,
+			"--uploader", m.Uploader,
+			"--yt-track", m.Track,
+			"--yt-artist", m.Artist,
+			"--data-dir", w.dataDir,
+		)
+		var out, errBuf bytes.Buffer
+		cmd.Stdout = &out
+		cmd.Stderr = &errBuf
+		if err := cmd.Run(); err == nil {
+			var res llmMetaResult
+			if json.Unmarshal(out.Bytes(), &res) == nil && strings.TrimSpace(res.Title) != "" {
+				w.logger.Info("LLM extracted metadata", "title", res.Title, "artist", res.Artist, "queries", res.BackdropQueries)
+				return strings.TrimSpace(res.Title), strings.TrimSpace(res.Artist), res.BackdropQueries
+			}
+		} else {
+			w.logger.Warn("LLM metadata extraction fallback", "err", err, "stderr", strings.TrimSpace(errBuf.String()))
+		}
+	}
+	t, a := cleanTitleArtist(m)
+	return t, a, nil
+}
+
+func (w *Worker) runBackdropScript(ctx context.Context, title, artist string, bpm float64, vizMode string, hasLyrics bool, llmQueries []string, outWebp string) backdropResult {
 	fallback := backdropResult{
 		BackdropURL: "",
 		Style:       "photo",
@@ -552,6 +586,9 @@ func (w *Worker) runBackdropScript(ctx context.Context, title, artist string, bp
 		"--bpm", fmt.Sprintf("%.0f", bpm),
 		"--viz", vizMode,
 		"--out", outWebp,
+	}
+	if len(llmQueries) > 0 {
+		args = append(args, "--queries", strings.Join(llmQueries, "|"))
 	}
 	if hasLyrics {
 		args = append(args, "--has-lyrics")
