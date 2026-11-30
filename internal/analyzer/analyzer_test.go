@@ -26,6 +26,17 @@ func TestExtractYouTubeID(t *testing.T) {
 	}
 }
 
+func TestCleanTitleArtist(t *testing.T) {
+	title, artist := cleanTitleArtist(ytMetadata{Title: "권은비(KWON EUN BI) 'Underwater' MV", Channel: "WOOLIM"})
+	if title != "Underwater" || artist != "권은비(KWON EUN BI)" {
+		t.Fatalf("got title=%q artist=%q, want Underwater / 권은비(KWON EUN BI)", title, artist)
+	}
+	title2, artist2 := cleanTitleArtist(ytMetadata{Title: "Ed Sheeran - Shivers [Official Lyric Video]"})
+	if title2 != "Shivers" || artist2 != "Ed Sheeran" {
+		t.Fatalf("got title=%q artist=%q, want Shivers / Ed Sheeran", title2, artist2)
+	}
+}
+
 func TestChooseVisualizerMode(t *testing.T) {
 	if got := chooseVisualizerMode("none", 84, 0.04); got != "wave" {
 		t.Fatalf("expected wave for calm instrumental, got %s", got)

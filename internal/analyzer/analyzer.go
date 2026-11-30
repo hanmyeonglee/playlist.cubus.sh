@@ -23,7 +23,12 @@ import (
 	"cubus.sh/playlist/internal/db"
 )
 
-var ytIDPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{11}$`)
+var (
+	ytIDPattern       = regexp.MustCompile(`^[A-Za-z0-9_-]{11}$`)
+	quotedTitleRe     = regexp.MustCompile(`^(.+?)\s*['"‘’“”「『《]([^'"‘’“”」』》]{1,120})['"‘’“”」』》]\s*(.*)$`)
+	dashSepRe         = regexp.MustCompile(`\s+[-–—|]\s+`)
+	trailingNoiseRe   = regexp.MustCompile(`(?i)\s*(?:[\[\(]\s*(?:official\s*(?:music\s*)?video|official\s*lyric\s*video|official\s*audio|official\s*mv|m/?v|lyrics?|audio|visualizer|hd|4k)\s*[\]\)]|\b(?:official\s*(?:music\s*)?video|official\s*mv|m/?v)\b)\s*$`)
+)
 
 // ExtractYouTubeID validates and extracts an 11-char YouTube video ID from a URL or bare ID.
 func ExtractYouTubeID(raw string) (string, error) {
@@ -215,21 +220,52 @@ func fetchYouTubeMeta(ctx context.Context, ytURL string) (ytMetadata, error) {
 	return m, nil
 }
 
+func stripTitleNoise(s string) string {
+	out := strings.TrimSpace(s)
+	for range 4 {
+		next := strings.TrimSpace(trailingNoiseRe.ReplaceAllString(out, ""))
+		if next == out {
+			break
+		}
+		out = next
+	}
+	return out
+}
+
 func cleanTitleArtist(m ytMetadata) (string, string) {
 	title := strings.TrimSpace(m.Track)
 	artist := strings.TrimSpace(m.Artist)
 	if title != "" && artist != "" {
-		return title, artist
+		return stripTitleNoise(title), artist
 	}
-	raw := strings.TrimSpace(m.Title)
-	if parts := strings.SplitN(raw, " - ", 2); len(parts) == 2 {
-		if artist == "" {
-			artist = strings.TrimSpace(parts[0])
-		}
-		if title == "" {
-			title = strings.TrimSpace(parts[1])
+	raw := stripTitleNoise(m.Title)
+
+	// Pattern 1: K-pop / YouTube quoted format: "권은비(KWON EUN BI) 'Underwater' MV"
+	if sm := quotedTitleRe.FindStringSubmatch(raw); len(sm) >= 3 {
+		candArtist := strings.TrimSpace(sm[1])
+		candTitle := strings.TrimSpace(sm[2])
+		if candArtist != "" && candTitle != "" {
+			if artist == "" {
+				artist = candArtist
+			}
+			if title == "" {
+				title = candTitle
+			}
 		}
 	}
+
+	// Pattern 2: Standard "Artist - Title" / "Artist – Title" / "Artist | Title"
+	if title == "" || artist == "" {
+		if parts := dashSepRe.Split(raw, 2); len(parts) == 2 {
+			if artist == "" {
+				artist = strings.TrimSpace(parts[0])
+			}
+			if title == "" {
+				title = stripTitleNoise(parts[1])
+			}
+		}
+	}
+
 	if title == "" {
 		title = raw
 	}
@@ -239,11 +275,7 @@ func cleanTitleArtist(m ytMetadata) (string, string) {
 			artist = strings.TrimSpace(m.Uploader)
 		}
 	}
-	// Strip common YouTube suffixes
-	for _, suf := range []string{"[Official Lyric Video]", "(Official Audio)", "[Official Video]", "(Official Video)", "(Audio)"} {
-		title = strings.TrimSpace(strings.ReplaceAll(title, suf, ""))
-	}
-	return title, artist
+	return stripTitleNoise(title), strings.TrimSpace(artist)
 }
 
 // analyzeAudioInMemory pipes yt-dlp bestaudio -> ffmpeg mono 22050Hz f32le PCM and computes 20fps 3-band energy.
@@ -481,6 +513,9 @@ func chooseVisualizerMode(lyricsType string, bpm, percussionRatio float64) strin
 	}
 	if bpm < 95 {
 		return "wave"
+	}
+	if percussionRatio >= 0.08 && bpm >= 115 {
+		return "spectrum"
 	}
 	return "orb"
 }

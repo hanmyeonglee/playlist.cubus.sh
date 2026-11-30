@@ -1,34 +1,25 @@
 /**
- * visualizer.js — High-DPI 60fps Apple Liquid Glass Audio Visualizer
+ * visualizer.js — Resolution-Independent Pure SVG Vector Audio Visualizer
  *
+ * Crisp at 4K/8K, smooth native 60fps, zero bitmap rasterization, strict CSP safe (createElementNS only).
  * Modes:
- *   - orb: Empty-center radial circular bar equalizer (Full Mix)
- *   - drums: Transient percussion visualizer (Kick shockwaves + Snare bursts + Hi-hat sparks)
- *   - beat: Tempo & 4/4 bar pulse visualizer synchronized to BPM/beats
- *   - wave: Layered luminous fluid silk ribbons (Melody / Harmonic focus)
- *   - spectrum: Prismatic glass bars + luminous heartbeat wave line
+ *   - orb: Empty-center circular multi-bar radial equalizer
+ *   - drums: 3-channel mirrored percussion meter (KICK / SNARE / HAT) + peak-hold caps
+ *   - beat: 4/4 measure orbital tempo track + sweeping phase arc + pulse rings
+ *   - wave: Layered luminous silk vector ribbons (Melody)
+ *   - spectrum: Rounded vector spectrum bars + smooth heartbeat crest path
  */
 
-const DEFAULT_PALETTE = [
-  [217, 43, 75],
-  [240, 106, 56],
-  [59, 19, 50],
-  [255, 180, 84],
-];
+const SVG_NS = "http://www.w3.org/2000/svg";
 
-function parseHexColor(hex, fallback) {
-  if (typeof hex !== "string" || !/^#[0-9a-fA-F]{6}$/.test(hex)) {
-    return [...fallback];
+const DEFAULT_PALETTE = ["#d92b4b", "#f06a38", "#3b1332", "#ffb454"];
+
+function svgEl(tag, attrs = {}) {
+  const node = document.createElementNS(SVG_NS, tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    node.setAttribute(k, String(v));
   }
-  return [
-    parseInt(hex.slice(1, 3), 16),
-    parseInt(hex.slice(3, 5), 16),
-    parseInt(hex.slice(5, 7), 16),
-  ];
-}
-
-function rgba(rgb, alpha) {
-  return `rgba(${Math.round(rgb[0])}, ${Math.round(rgb[1])}, ${Math.round(rgb[2])}, ${alpha})`;
+  return node;
 }
 
 function lerp(a, b, t) {
@@ -101,7 +92,6 @@ export function sampleTrackEnergy(analysis, timeSec, isPlaying) {
   const beatInfo = computeBeatInfo(analysis.beats, timeSec);
   const beat = beatInfo.pulse;
 
-  // Short-window positive flux (transient onset) for percussion separation
   const prevT = Math.max(0, timeSec - 0.085);
   const bassFlux = Math.max(0, bass - sampleSeries(analysis.bass, fps, prevT));
   const midFlux = Math.max(0, mid - sampleSeries(analysis.mid, fps, prevT));
@@ -127,17 +117,12 @@ export function sampleTrackEnergy(analysis, timeSec, isPlaying) {
 }
 
 export class AudioVisualizer {
-  constructor(canvasEl) {
-    this.canvas = canvasEl;
-    this.ctx = canvasEl.getContext("2d", { alpha: true });
-
-    this.mode = "orb"; // "orb" | "wave" | "spectrum"
-    this.width = 300;
-    this.height = 300;
-    this.dpr = 1;
-
-    this.currentRgb = DEFAULT_PALETTE.map((c) => [...c]);
-    this.targetRgb = DEFAULT_PALETTE.map((c) => [...c]);
+  constructor(svgRootEl) {
+    this.svg = svgRootEl;
+    this.mode = "orb";
+    this.palette = [...DEFAULT_PALETTE];
+    this.width = 320;
+    this.height = 200;
 
     this.smooth = {
       bass: 0.16,
@@ -150,10 +135,15 @@ export class AudioVisualizer {
       hat: 0,
     };
     this.phase = 0;
-    this._drumRings = [];
-    this._lastDrumBeatIdx = -1;
-    this._beatRings = [];
-    this._lastBeatRingIdx = -1;
+
+    this._radialLevels = new Float32Array(36);
+    this._drumBars = new Float32Array(15);
+    this._drumCaps = new Float32Array(15);
+    this._specLevels = new Float32Array(28);
+    this._beatPulseAge = 1;
+    this._lastBeatIdx = -1;
+    this._kickPulseAge = 1;
+    this._lastKickIdx = -1;
 
     this._mqlReduced =
       typeof window.matchMedia === "function"
@@ -167,15 +157,19 @@ export class AudioVisualizer {
       this._mqlReduced.addEventListener("change", this._onReducedMotionChange);
     }
 
-    this._barLevels = new Float32Array(44);
-    this._radialLevels = new Float32Array(56);
-    this._drumCaps = new Float32Array(15);
-    this._drumBars = new Float32Array(15);
     this._syncSize();
+    this._rebuildScene();
 
     if (typeof ResizeObserver === "function") {
-      this._ro = new ResizeObserver(() => this._syncSize());
-      this._ro.observe(this.canvas.parentElement || this.canvas);
+      this._ro = new ResizeObserver(() => {
+        const prevW = this.width;
+        const prevH = this.height;
+        this._syncSize();
+        if (Math.abs(this.width - prevW) > 4 || Math.abs(this.height - prevH) > 4) {
+          this._rebuildScene();
+        }
+      });
+      this._ro.observe(this.svg.parentElement || this.svg);
     }
   }
 
@@ -197,60 +191,372 @@ export class AudioVisualizer {
       mode === "wave" ||
       mode === "spectrum"
     ) {
-      this.mode = mode;
+      if (this.mode !== mode) {
+        this.mode = mode;
+        this._rebuildScene();
+      }
     }
   }
 
   setPalette(hexList) {
-    if (!Array.isArray(hexList)) return;
-    for (let i = 0; i < 4; i += 1) {
-      this.targetRgb[i] = parseHexColor(hexList[i], DEFAULT_PALETTE[i]);
-    }
+    if (!Array.isArray(hexList) || hexList.length < 4) return;
+    this.palette = hexList.slice(0, 4).map((h, i) =>
+      typeof h === "string" && /^#[0-9a-fA-F]{6}$/.test(h) ? h : DEFAULT_PALETTE[i],
+    );
+    this._updatePaletteStops();
   }
 
   _syncSize() {
-    const parent = this.canvas.parentElement || this.canvas;
+    const parent = this.svg.parentElement || this.svg;
     const rect = parent.getBoundingClientRect();
-    const w = Math.max(1, Math.round(rect.width));
-    const h = Math.max(1, Math.round(rect.height));
-    const dpr = 1;
-
-    if (w === this.width && h === this.height && dpr === this.dpr) return;
-
+    const w = Math.max(120, Math.round(rect.width || 320));
+    const h = Math.max(90, Math.round(rect.height || 200));
     this.width = w;
     this.height = h;
-    this.dpr = dpr;
-    this.canvas.width = Math.max(1, Math.round(w * dpr));
-    this.canvas.height = Math.max(1, Math.round(h * dpr));
+    this.svg.setAttribute("viewBox", `0 0 ${w} ${h}`);
+  }
+
+  _updatePaletteStops() {
+    const [c0, c1, c2, c3] = this.palette;
+    const setStop = (id, color) => {
+      const el = this._stops && this._stops[id];
+      if (el) el.setAttribute("stop-color", color);
+    };
+    setStop("g0", c0);
+    setStop("g1", c1);
+    setStop("g2", c2);
+    setStop("g3", c3);
+    setStop("d0a", c0);
+    setStop("d0b", c1);
+    setStop("d1a", c1);
+    setStop("d1b", c3);
+    setStop("d2a", c3);
+    setStop("w0", c0);
+    setStop("w1", c1);
+    setStop("w2", c3);
+    if (this._nodes) {
+      if (this._nodes.beatArc) this._nodes.beatArc.setAttribute("stroke", c3);
+      if (this._nodes.beatRing) this._nodes.beatRing.setAttribute("stroke", c0);
+      if (this._nodes.kickRing) this._nodes.kickRing.setAttribute("stroke", c0);
+      if (this._nodes.waveStrokes) {
+        this._nodes.waveStrokes[0].setAttribute("stroke", c0);
+        this._nodes.waveStrokes[1].setAttribute("stroke", c1);
+        this._nodes.waveStrokes[2].setAttribute("stroke", c3);
+      }
+      if (this._nodes.drumLabels) {
+        this._nodes.drumLabels[0].setAttribute("fill", c1);
+        this._nodes.drumLabels[1].setAttribute("fill", c3);
+      }
+    }
+  }
+
+  _rebuildScene() {
+    this.svg.replaceChildren();
+    const w = this.width;
+    const h = this.height;
+    const [c0, c1, c2, c3] = this.palette;
+
+    const defs = svgEl("defs");
+    this._stops = {};
+
+    const mkGrad = (id, x1, y1, x2, y2, stops) => {
+      const g = svgEl("linearGradient", { id, x1, y1, x2, y2 });
+      for (const [key, offset, color, opacity] of stops) {
+        const st = svgEl("stop", { offset, "stop-color": color, "stop-opacity": opacity });
+        if (key) this._stops[key] = st;
+        g.appendChild(st);
+      }
+      defs.appendChild(g);
+    };
+
+    mkGrad("vizGradMain", "0%", "100%", "0%", "0%", [
+      ["g2", "0%", c2, "0.45"],
+      ["g0", "40%", c0, "0.85"],
+      ["g1", "78%", c1, "0.92"],
+      ["g3", "100%", c3, "0.98"],
+    ]);
+    mkGrad("vizGradKick", "0%", "0%", "0%", "100%", [
+      ["d0b", "0%", c1, "0.95"],
+      ["d0a", "50%", c0, "0.78"],
+      [null, "100%", c1, "0.95"],
+    ]);
+    mkGrad("vizGradSnare", "0%", "0%", "0%", "100%", [
+      ["d1b", "0%", c3, "0.95"],
+      ["d1a", "50%", c1, "0.78"],
+      [null, "100%", c3, "0.95"],
+    ]);
+    mkGrad("vizGradHat", "0%", "0%", "0%", "100%", [
+      [null, "0%", "#ffffff", "0.95"],
+      ["d2a", "50%", c3, "0.76"],
+      [null, "100%", "#ffffff", "0.95"],
+    ]);
+    mkGrad("vizWave0", "0%", "0%", "0%", "100%", [
+      ["w0", "0%", c0, "0.30"],
+      [null, "100%", c0, "0.0"],
+    ]);
+    mkGrad("vizWave1", "0%", "0%", "0%", "100%", [
+      ["w1", "0%", c1, "0.28"],
+      [null, "100%", c1, "0.0"],
+    ]);
+    mkGrad("vizWave2", "0%", "0%", "0%", "100%", [
+      ["w2", "0%", c3, "0.24"],
+      [null, "100%", c3, "0.0"],
+    ]);
+
+    this.svg.appendChild(defs);
+    this._nodes = {};
+
+    const topPad = h <= 160 ? 22 : 30;
+    const availH = Math.max(48, h - topPad - 10);
+    const cx = w * 0.5;
+    const cy = topPad + availH * 0.5;
+    const minDim = Math.min(w - 24, availH);
+
+    if (this.mode === "orb") {
+      const count = w <= 205 ? 28 : 36;
+      const innerR = minDim * 0.24;
+      const barW = Math.max(2.2, Math.min(5, ((2 * Math.PI * innerR) / count) * 0.54));
+      const group = svgEl("g", {
+        "stroke-linecap": "round",
+        "stroke-width": barW.toFixed(2),
+      });
+      const lines = [];
+      for (let i = 0; i < count; i += 1) {
+        const line = svgEl("line", {
+          x1: cx,
+          y1: cy,
+          x2: cx,
+          y2: cy,
+          stroke: "url(#vizGradMain)",
+        });
+        group.appendChild(line);
+        lines.push(line);
+      }
+      this.svg.appendChild(group);
+      this._nodes.radialLines = lines;
+      this._nodes.radialGeom = { cx, cy, innerR, maxLen: Math.max(12, minDim * 0.48 - innerR) };
+    } else if (this.mode === "drums") {
+      const padX = Math.max(16, w * 0.08);
+      const usableW = Math.max(60, w - padX * 2);
+      const midY = topPad + availH * 0.46;
+      const halfMaxH = Math.max(16, availH * 0.36);
+      const zoneGap = w <= 205 ? 8 : Math.max(14, usableW * 0.06);
+      const zoneW = (usableW - zoneGap * 2) / 3;
+      const barSlot = zoneW / 5;
+      const barW = Math.max(2.6, Math.min(8, barSlot * 0.58));
+
+      const kickRing = svgEl("ellipse", {
+        cx,
+        cy: midY,
+        rx: usableW * 0.2,
+        ry: halfMaxH * 0.35,
+        fill: "none",
+        stroke: c0,
+        "stroke-width": "1.6",
+        opacity: "0",
+      });
+      const axis = svgEl("line", {
+        x1: padX,
+        y1: midY,
+        x2: w - padX,
+        y2: midY,
+        stroke: "rgba(255,255,255,0.14)",
+        "stroke-width": "1",
+      });
+      this.svg.append(kickRing, axis);
+
+      const grads = ["url(#vizGradKick)", "url(#vizGradSnare)", "url(#vizGradHat)"];
+      const labels = ["KICK", "SNARE", "HAT"];
+      const labelColors = [c1, c3, "#ffffff"];
+      const bars = [];
+      const topCaps = [];
+      const botCaps = [];
+      const labelEls = [];
+
+      for (let z = 0; z < 3; z += 1) {
+        const zx = padX + z * (zoneW + zoneGap);
+        for (let b = 0; b < 5; b += 1) {
+          const x = zx + b * barSlot + (barSlot - barW) * 0.5;
+          const rect = svgEl("rect", {
+            x: x.toFixed(1),
+            y: (midY - 4).toFixed(1),
+            width: barW.toFixed(1),
+            height: "8",
+            rx: (barW * 0.5).toFixed(1),
+            fill: grads[z],
+          });
+          const tc = svgEl("rect", {
+            x: x.toFixed(1),
+            y: (midY - 8).toFixed(1),
+            width: barW.toFixed(1),
+            height: "2.2",
+            rx: "1",
+            fill: "rgba(255,255,255,0.85)",
+          });
+          const bc = svgEl("rect", {
+            x: x.toFixed(1),
+            y: (midY + 6).toFixed(1),
+            width: barW.toFixed(1),
+            height: "2.2",
+            rx: "1",
+            fill: "rgba(255,255,255,0.85)",
+          });
+          this.svg.append(rect, tc, bc);
+          bars.push(rect);
+          topCaps.push(tc);
+          botCaps.push(bc);
+        }
+        if (w > 205 && availH >= 96) {
+          const txt = svgEl("text", {
+            x: (zx + zoneW * 0.5).toFixed(1),
+            y: (midY + halfMaxH + 17).toFixed(1),
+            "text-anchor": "middle",
+            "font-size": "9.5",
+            "font-weight": "600",
+            "letter-spacing": "0.08em",
+            fill: labelColors[z],
+            opacity: "0.75",
+          });
+          txt.textContent = labels[z];
+          this.svg.appendChild(txt);
+          labelEls.push(txt);
+        }
+      }
+      this._nodes.kickRing = kickRing;
+      this._nodes.drumBars = bars;
+      this._nodes.drumTopCaps = topCaps;
+      this._nodes.drumBotCaps = botCaps;
+      this._nodes.drumLabels = labelEls.length >= 2 ? labelEls : null;
+      this._nodes.drumGeom = { midY, halfMaxH, usableW };
+    } else if (this.mode === "beat") {
+      const trackR = minDim * 0.34;
+      const beatRing = svgEl("circle", {
+        cx,
+        cy,
+        r: trackR,
+        fill: "none",
+        stroke: c0,
+        "stroke-width": "2",
+        opacity: "0",
+      });
+      const orbit = svgEl("circle", {
+        cx,
+        cy,
+        r: trackR,
+        fill: "none",
+        stroke: "rgba(255,255,255,0.16)",
+        "stroke-width": "1.5",
+      });
+      const beatArc = svgEl("path", {
+        d: "",
+        fill: "none",
+        stroke: c3,
+        "stroke-width": "3",
+        "stroke-linecap": "round",
+      });
+      const head = svgEl("circle", {
+        cx,
+        cy: cy - trackR,
+        r: "4",
+        fill: "#ffffff",
+      });
+      const centerBar = svgEl("rect", {
+        x: cx - 20,
+        y: cy - 2,
+        width: 40,
+        height: 4,
+        rx: 2,
+        fill: "url(#vizGradMain)",
+      });
+      this.svg.append(beatRing, orbit, beatArc, centerBar);
+      const beatNodes = [];
+      for (let b = 0; b < 4; b += 1) {
+        const theta = -Math.PI * 0.5 + (b / 4) * Math.PI * 2;
+        const node = svgEl("circle", {
+          cx: (cx + Math.cos(theta) * trackR).toFixed(1),
+          cy: (cy + Math.sin(theta) * trackR).toFixed(1),
+          r: b === 0 ? "6.5" : "4.8",
+          fill: b === 0 ? c3 : "rgba(255,255,255,0.35)",
+        });
+        this.svg.appendChild(node);
+        beatNodes.push(node);
+      }
+      this.svg.appendChild(head);
+      this._nodes.beatRing = beatRing;
+      this._nodes.beatArc = beatArc;
+      this._nodes.beatHead = head;
+      this._nodes.beatNodes = beatNodes;
+      this._nodes.beatCenterBar = centerBar;
+      this._nodes.beatGeom = { cx, cy, trackR, minDim };
+    } else if (this.mode === "wave") {
+      const fills = ["url(#vizWave0)", "url(#vizWave1)", "url(#vizWave2)"];
+      const strokes = [c0, c1, c3, "rgba(255,255,255,0.88)"];
+      const widths = [2.2, 2.0, 1.8, 1.3];
+      const waveFills = [];
+      const waveStrokes = [];
+      for (let i = 0; i < 4; i += 1) {
+        if (i < 3) {
+          const fp = svgEl("path", { d: "", fill: fills[i] });
+          this.svg.appendChild(fp);
+          waveFills.push(fp);
+        }
+        const sp = svgEl("path", {
+          d: "",
+          fill: "none",
+          stroke: strokes[i],
+          "stroke-width": widths[i],
+          "stroke-linecap": "round",
+        });
+        this.svg.appendChild(sp);
+        waveStrokes.push(sp);
+      }
+      this._nodes.waveFills = waveFills;
+      this._nodes.waveStrokes = waveStrokes;
+      this._nodes.waveGeom = { w, midY: cy, availH };
+    } else {
+      const padX = Math.max(12, w * 0.06);
+      const usableW = Math.max(48, w - padX * 2);
+      const baseY = h - 14;
+      const usableH = Math.max(30, baseY - topPad - 8);
+      const count = w <= 205 ? 16 : 28;
+      const slotW = usableW / count;
+      const barW = Math.max(3, Math.min(9, slotW * 0.6));
+      const bars = [];
+      for (let i = 0; i < count; i += 1) {
+        const x = padX + i * slotW + (slotW - barW) * 0.5;
+        const rect = svgEl("rect", {
+          x: x.toFixed(1),
+          y: (baseY - 6).toFixed(1),
+          width: barW.toFixed(1),
+          height: "6",
+          rx: (barW * 0.5).toFixed(1),
+          fill: "url(#vizGradMain)",
+        });
+        this.svg.appendChild(rect);
+        bars.push(rect);
+      }
+      const crest = svgEl("path", {
+        d: "",
+        fill: "none",
+        stroke: "rgba(255,255,255,0.92)",
+        "stroke-width": "2",
+        "stroke-linecap": "round",
+      });
+      this.svg.appendChild(crest);
+      this._nodes.specBars = bars;
+      this._nodes.specCrest = crest;
+      this._nodes.specGeom = { padX, slotW, barW, baseY, usableH, count };
+    }
   }
 
   render(energy, dtSec, isPlaying) {
-    const ctx = this.ctx;
-    if (!ctx) return;
-
-    const currentDpr = 1;
-    if (currentDpr !== this.dpr) {
-      this._syncSize();
-    }
-    if (this.width < 2 || this.height < 2) return;
-
     const dt = Math.min(0.05, Math.max(0.001, dtSec));
-
-    // Cross-fade palette smoothly over ~1.2s
-    const colorRate = 1 - Math.exp(-dt * 2.8);
-    for (let i = 0; i < 4; i += 1) {
-      for (let ch = 0; ch < 3; ch += 1) {
-        this.currentRgb[i][ch] = lerp(this.currentRgb[i][ch], this.targetRgb[i][ch], colorRate);
-      }
-    }
-
-    // Fast attack, smooth liquid release on audio bands
     const smoothBand = (cur, target) => {
-      const rate = target > cur ? 1 - Math.exp(-dt * 20) : 1 - Math.exp(-dt * 8);
+      const rate = target > cur ? 1 - Math.exp(-dt * 22) : 1 - Math.exp(-dt * 9);
       return lerp(cur, target, rate);
     };
 
-    const idleWave = isPlaying ? 0 : 0.04 * Math.sin(this.phase * 1.4);
+    const idleWave = isPlaying ? 0 : 0.03 * Math.sin(this.phase * 1.4);
     this.smooth.bass = smoothBand(this.smooth.bass, energy.bass + idleWave);
     this.smooth.mid = smoothBand(this.smooth.mid, energy.mid + idleWave * 0.7);
     this.smooth.high = smoothBand(this.smooth.high, energy.high);
@@ -264,536 +570,206 @@ export class AudioVisualizer {
     const speed = isPlaying ? 1.4 + this.smooth.bass * 1.9 : 0.45;
     this.phase += dt * speed * motionScale;
 
-    ctx.save();
-    ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
-    ctx.clearRect(0, 0, this.width, this.height);
-
-    const isCompact = this.width <= 205;
-    const activeMode = this.mode;
-
-    if (activeMode === "orb") {
-      this._drawOrb(ctx, dt, isCompact);
-    } else if (activeMode === "drums") {
-      this._drawDrums(ctx, dt, energy, isPlaying, isCompact);
-    } else if (activeMode === "beat") {
-      this._drawBeat(ctx, dt, energy, isPlaying, isCompact);
-    } else if (activeMode === "wave") {
-      this._drawWave(ctx, isCompact);
+    if (this.mode === "orb") {
+      this._renderRadial(dt);
+    } else if (this.mode === "drums") {
+      this._renderDrums(dt, energy, isPlaying);
+    } else if (this.mode === "beat") {
+      this._renderBeat(dt, energy, isPlaying);
+    } else if (this.mode === "wave") {
+      this._renderWave();
     } else {
-      this._drawSpectrum(ctx, dt, isCompact);
+      this._renderSpectrum(dt);
     }
-
-    ctx.restore();
   }
 
-  _drawOrb(ctx, dt, compact) {
-    const w = this.width;
-    const h = this.height;
-    const reserveBottom = compact ? 6 : h <= 215 ? 36 : 48;
-    const reserveTop = compact ? 6 : h <= 215 ? 18 : 26;
-    const availH = Math.max(40, h - reserveBottom - reserveTop);
-    const cx = w * 0.5;
-    const cy = compact ? h * 0.5 : reserveTop + availH * 0.5;
-    const minDim = Math.min(Math.max(40, w - 16), availH);
+  _renderRadial(dt) {
+    const lines = this._nodes.radialLines;
+    const g = this._nodes.radialGeom;
+    if (!lines || !g) return;
     const { bass, mid, high, peak, beat } = this.smooth;
-    const [c0, c1, c2, c3] = this.currentRgb;
+    const count = lines.length;
+    const innerR = g.innerR * (1 + bass * 0.06 + beat * 0.04);
+    const attack = 1 - Math.exp(-dt * 24);
+    const release = 1 - Math.exp(-dt * 10);
 
-    // Empty center with radial multi-bar ring around it
-    const innerR = minDim * (compact ? 0.22 : 0.24) * (1 + bass * 0.06 + beat * 0.04);
-    const maxBarLen = Math.max(10, minDim * 0.48 - innerR);
-    const barCount = compact ? 32 : 52;
-    const barWidth = Math.max(2, Math.min(5.2, ((2 * Math.PI * innerR) / barCount) * 0.52));
-
-    const attackRate = 1 - Math.exp(-dt * 24);
-    const releaseRate = 1 - Math.exp(-dt * 10);
-
-    ctx.save();
-    ctx.globalCompositeOperation = "lighter";
-    ctx.lineCap = "round";
-
-    // Single shared radial gradient instead of 52 per-bar createLinearGradient calls
-    const radialGrad = ctx.createRadialGradient(cx, cy, innerR, cx, cy, innerR + maxBarLen);
-    radialGrad.addColorStop(0, rgba(c0, 0.72));
-    radialGrad.addColorStop(0.55, rgba(c1, 0.88));
-    radialGrad.addColorStop(1, rgba(c3, 0.96));
-    ctx.strokeStyle = radialGrad;
-    ctx.lineWidth = barWidth;
-
-    ctx.beginPath();
-    for (let i = 0; i < barCount; i += 1) {
-      const u = i / barCount;
+    for (let i = 0; i < count; i += 1) {
+      const u = i / count;
       const sym = 1 - Math.abs(2 * u - 1);
       const bassW = Math.exp(-Math.pow((sym - 0.15) / 0.28, 2));
       const midW = Math.exp(-Math.pow((sym - 0.52) / 0.3, 2));
       const highW = Math.exp(-Math.pow((sym - 0.88) / 0.25, 2));
-
-      const detail =
-        0.54 +
-        0.26 * Math.sin(i * 0.65 + this.phase * 2.8) +
-        0.2 * Math.cos(i * 1.35 - this.phase * 3.9);
-
-      const target = clamp01(
-        (bass * bassW * 1.15 +
-          mid * midW * 1.1 +
-          high * highW * 1.05 +
-          peak * 0.24 +
-          beat * 0.18) *
-          detail,
-      );
-
+      const detail = 0.54 + 0.26 * Math.sin(i * 0.65 + this.phase * 2.8) + 0.2 * Math.cos(i * 1.35 - this.phase * 3.9);
+      const target = clamp01((bass * bassW * 1.15 + mid * midW * 1.1 + high * highW * 1.05 + peak * 0.24 + beat * 0.18) * detail);
       const prev = this._radialLevels[i];
-      const level = lerp(prev, target, target > prev ? attackRate : releaseRate);
+      const level = lerp(prev, target, target > prev ? attack : release);
       this._radialLevels[i] = level;
 
       const theta = u * Math.PI * 2 - Math.PI * 0.5 + this.phase * 0.12;
       const cosT = Math.cos(theta);
       const sinT = Math.sin(theta);
+      const len = Math.max(5, level * g.maxLen * 0.94);
 
-      const barLen = Math.max(compact ? 4 : 6, level * maxBarLen * 0.94);
-      ctx.moveTo(cx + cosT * innerR, cy + sinT * innerR);
-      ctx.lineTo(cx + cosT * (innerR + barLen), cy + sinT * (innerR + barLen));
+      const el = lines[i];
+      el.setAttribute("x1", (g.cx + cosT * innerR).toFixed(1));
+      el.setAttribute("y1", (g.cy + sinT * innerR).toFixed(1));
+      el.setAttribute("x2", (g.cx + cosT * (innerR + len)).toFixed(1));
+      el.setAttribute("y2", (g.cy + sinT * (innerR + len)).toFixed(1));
     }
-    ctx.stroke();
-
-    ctx.restore();
   }
 
-  _drawDrums(ctx, dt, energy, isPlaying, compact) {
-    const w = this.width;
-    const h = this.height;
-    const reserveBottom = compact ? 10 : h <= 215 ? 42 : 54;
-    const reserveTop = compact ? 10 : h <= 215 ? 20 : 28;
-    const availH = Math.max(40, h - reserveBottom - reserveTop);
-    const midY = reserveTop + availH * 0.48;
+  _renderDrums(dt, energy, isPlaying) {
+    const bars = this._nodes.drumBars;
+    const g = this._nodes.drumGeom;
+    if (!bars || !g) return;
     const { kick, snare, hat, beat } = this.smooth;
-    const [c0, c1, c2, c3] = this.currentRgb;
-
-    // Spawn subtle wide shockwave on strong kick hits
     const bIdx = energy.beatIndex || 0;
-    if (isPlaying && bIdx !== this._lastDrumBeatIdx && energy.kick > 0.3) {
-      this._lastDrumBeatIdx = bIdx;
-      this._drumRings.push({
-        age: 0,
-        maxAge: 0.58,
-        strength: energy.kick,
-      });
-      if (this._drumRings.length > 4) this._drumRings.shift();
+    if (isPlaying && bIdx !== this._lastKickIdx && energy.kick > 0.28) {
+      this._lastKickIdx = bIdx;
+      this._kickPulseAge = 0;
+    }
+    this._kickPulseAge = Math.min(1, this._kickPulseAge + dt * 1.8);
+    if (this._nodes.kickRing) {
+      const p = this._kickPulseAge;
+      const ease = 1 - Math.pow(1 - p, 2.4);
+      this._nodes.kickRing.setAttribute("rx", (g.usableW * (0.16 + ease * 0.34)).toFixed(1));
+      this._nodes.kickRing.setAttribute("ry", (g.halfMaxH * (0.28 + ease * 0.7)).toFixed(1));
+      this._nodes.kickRing.setAttribute("opacity", ((1 - p) * 0.45).toFixed(2));
     }
 
-    const padX = compact ? Math.max(12, w * 0.08) : Math.max(24, w * 0.09);
-    const usableW = Math.max(48, w - padX * 2);
-    const halfMaxH = Math.max(14, availH * (compact ? 0.42 : 0.38));
-
-    // 3 sleek mirrored percussion zones: KICK (5 bars), SNARE (5 bars), HAT (5 bars)
-    const zones = [
-      { label: "KICK", level: kick, colorA: c0, colorB: c1, shape: [0.62, 0.86, 1.0, 0.86, 0.62] },
-      { label: "SNARE", level: snare, colorA: c1, colorB: c3, shape: [0.55, 0.82, 1.0, 0.82, 0.55] },
-      { label: "HAT", level: hat, colorA: c3, colorB: [255, 255, 255], shape: [0.48, 0.76, 1.0, 0.76, 0.48] },
+    const levels = [kick, snare, hat];
+    const shapes = [
+      [0.62, 0.86, 1.0, 0.86, 0.62],
+      [0.55, 0.82, 1.0, 0.82, 0.55],
+      [0.48, 0.76, 1.0, 0.76, 0.48],
     ];
-
-    const zoneGap = compact ? 8 : Math.max(14, usableW * 0.06);
-    const zoneW = (usableW - zoneGap * 2) / 3;
-    const barsPerZone = 5;
-    const barSlot = zoneW / barsPerZone;
-    const barW = Math.max(2.5, Math.min(8, barSlot * 0.58));
-
-    ctx.save();
-
-    // 1. Subtle kick floor glow & horizontal baseline
-    const baseGlow = ctx.createRadialGradient(w * 0.5, midY, 4, w * 0.5, midY, Math.max(w, availH) * 0.48);
-    baseGlow.addColorStop(0, rgba(c0, 0.14 + kick * 0.24));
-    baseGlow.addColorStop(0.6, rgba(c1, 0.05 + snare * 0.1));
-    baseGlow.addColorStop(1, rgba(c2, 0));
-    ctx.fillStyle = baseGlow;
-    ctx.fillRect(0, 0, w, h);
-
-    // Subtle expanding kick pulse ellipse behind the bars
-    const nextRings = [];
-    for (const ring of this._drumRings) {
-      ring.age += dt;
-      if (ring.age >= ring.maxAge) continue;
-      nextRings.push(ring);
-      const p = ring.age / ring.maxAge;
-      const ease = 1 - Math.pow(1 - p, 2.5);
-      const rx = usableW * (0.16 + ease * 0.36);
-      const ry = halfMaxH * (0.28 + ease * 0.72);
-      ctx.strokeStyle = rgba(c0, (1 - p) * (0.24 + ring.strength * 0.32));
-      ctx.lineWidth = 1.6 * (1 - p * 0.4);
-      ctx.beginPath();
-      ctx.ellipse(w * 0.5, midY, rx, ry, 0, 0, Math.PI * 2);
-      ctx.stroke();
-    }
-    this._drumRings = nextRings;
-
-    // Hairline center equilibrium axis
-    ctx.strokeStyle = "rgba(255, 255, 255, 0.12)";
-    ctx.lineWidth = 1;
-    ctx.beginPath();
-    ctx.moveTo(padX, midY);
-    ctx.lineTo(w - padX, midY);
-    ctx.stroke();
-
-    const attackRate = 1 - Math.exp(-dt * 34);
-    const releaseRate = 1 - Math.exp(-dt * 12);
-    const capGravity = dt * 0.62;
-
-    ctx.globalCompositeOperation = "lighter";
+    const attack = 1 - Math.exp(-dt * 34);
+    const release = 1 - Math.exp(-dt * 12);
+    const capGravity = dt * 0.65;
 
     for (let z = 0; z < 3; z += 1) {
-      const zone = zones[z];
-      const zx = padX + z * (zoneW + zoneGap);
-      // One shared vertical gradient per zone instead of 15 per-bar gradients
-      const zoneGrad = ctx.createLinearGradient(0, midY - halfMaxH, 0, midY + halfMaxH);
-      zoneGrad.addColorStop(0, rgba(zone.colorB, 0.94));
-      zoneGrad.addColorStop(0.5, rgba(zone.colorA, 0.72));
-      zoneGrad.addColorStop(1, rgba(zone.colorB, 0.94));
-
-      for (let b = 0; b < barsPerZone; b += 1) {
-        const idx = z * barsPerZone + b;
+      for (let b = 0; b < 5; b += 1) {
+        const idx = z * 5 + b;
         const ripple = 0.84 + 0.16 * Math.sin(this.phase * (3.2 + z * 1.4) + b * 1.15);
-        const target = clamp01((0.06 + zone.level * 0.94 + beat * (z === 0 ? 0.12 : 0.05)) * zone.shape[b] * ripple);
-
+        const target = clamp01((0.06 + levels[z] * 0.94 + beat * (z === 0 ? 0.12 : 0.05)) * shapes[z][b] * ripple);
         const prev = this._drumBars[idx];
-        const cur = lerp(prev, target, target > prev ? attackRate : releaseRate);
+        const cur = lerp(prev, target, target > prev ? attack : release);
         this._drumBars[idx] = cur;
+        this._drumCaps[idx] = cur >= this._drumCaps[idx] ? cur : Math.max(cur, this._drumCaps[idx] - capGravity);
 
-        // Floating peak-hold cap with gentle gravity
-        if (cur >= this._drumCaps[idx]) {
-          this._drumCaps[idx] = cur;
-        } else {
-          this._drumCaps[idx] = Math.max(cur, this._drumCaps[idx] - capGravity);
-        }
-        const cap = this._drumCaps[idx];
-
-        const barHalfH = Math.max(3, cur * halfMaxH);
-        const x = zx + b * barSlot + (barSlot - barW) * 0.5;
-        const yTop = midY - barHalfH;
-        const totalH = barHalfH * 2;
-
-        ctx.fillStyle = zoneGrad;
-        const r = barW * 0.5;
-        ctx.beginPath();
-        if (typeof ctx.roundRect === "function") {
-          ctx.roundRect(x, yTop, barW, totalH, r);
-        } else {
-          ctx.rect(x, yTop, barW, totalH);
-        }
-        ctx.fill();
-
-        // Crisp floating peak-hold caps (top & bottom)
-        const capOffset = Math.max(barHalfH + 3, cap * halfMaxH + 3);
-        const capH = 2.2;
-        ctx.fillStyle = rgba([255, 255, 255], 0.55 + cur * 0.4);
-        ctx.fillRect(x, midY - capOffset - capH, barW, capH);
-        ctx.fillRect(x, midY + capOffset, barW, capH);
-      }
-
-      // Minimal micro-label underneath each percussion zone (hidden in compact 1x1)
-      if (!compact && availH >= 110) {
-        ctx.save();
-        ctx.globalCompositeOperation = "source-over";
-        ctx.font = "600 10px -apple-system, BlinkMacSystemFont, sans-serif";
-        ctx.textAlign = "center";
-        ctx.fillStyle = rgba(zone.colorB, 0.55 + zone.level * 0.4);
-        ctx.fillText(zone.label, zx + zoneW * 0.5, midY + halfMaxH + 20);
-        ctx.restore();
+        const halfH = Math.max(3, cur * g.halfMaxH);
+        const capOff = Math.max(halfH + 3, this._drumCaps[idx] * g.halfMaxH + 3);
+        bars[idx].setAttribute("y", (g.midY - halfH).toFixed(1));
+        bars[idx].setAttribute("height", (halfH * 2).toFixed(1));
+        this._nodes.drumTopCaps[idx].setAttribute("y", (g.midY - capOff - 2.2).toFixed(1));
+        this._nodes.drumBotCaps[idx].setAttribute("y", (g.midY + capOff).toFixed(1));
       }
     }
-
-    ctx.restore();
   }
 
-  _drawBeat(ctx, dt, energy, isPlaying, compact) {
-    const w = this.width;
-    const h = this.height;
-    const reserveBottom = compact ? 6 : h <= 215 ? 36 : 48;
-    const reserveTop = compact ? 6 : h <= 215 ? 18 : 26;
-    const availH = Math.max(40, h - reserveBottom - reserveTop);
-    const cx = w * 0.5;
-    const cy = compact ? h * 0.5 : reserveTop + availH * 0.5;
-    const minDim = Math.min(Math.max(40, w - 16), availH);
+  _renderBeat(dt, energy, isPlaying) {
+    const g = this._nodes.beatGeom;
+    if (!g) return;
     const { beat, bass } = this.smooth;
-    const [c0, c1, c2, c3] = this.currentRgb;
-
     const beatIdx = energy.beatIndex || 0;
     const beatInBar = beatIdx % 4;
-    const beatProg = isPlaying ? energy.beatProgress || 0 : (this.phase * 0.35) % 1;
+    const prog = isPlaying ? energy.beatProgress || 0 : (this.phase * 0.35) % 1;
 
-    if (isPlaying && beatIdx !== this._lastBeatRingIdx) {
-      this._lastBeatRingIdx = beatIdx;
-      this._beatRings.push({
-        age: 0,
-        maxAge: beatInBar === 0 ? 0.85 : 0.62,
-        isDownbeat: beatInBar === 0,
-      });
-      if (this._beatRings.length > 6) this._beatRings.shift();
+    if (isPlaying && beatIdx !== this._lastBeatIdx) {
+      this._lastBeatIdx = beatIdx;
+      this._beatPulseAge = 0;
     }
+    this._beatPulseAge = Math.min(1, this._beatPulseAge + dt * 1.6);
 
-    const trackR = minDim * 0.33;
+    const p = this._beatPulseAge;
+    this._nodes.beatRing.setAttribute("r", (g.trackR + p * g.minDim * 0.16).toFixed(1));
+    this._nodes.beatRing.setAttribute("opacity", ((1 - p) * 0.65).toFixed(2));
 
-    ctx.save();
-    ctx.globalCompositeOperation = "lighter";
+    const startA = -Math.PI * 0.5 + (beatInBar / 4) * Math.PI * 2;
+    const endA = startA + Math.max(0.04, (prog / 4) * Math.PI * 2);
+    const sx = g.cx + Math.cos(startA) * g.trackR;
+    const sy = g.cy + Math.sin(startA) * g.trackR;
+    const ex = g.cx + Math.cos(endA) * g.trackR;
+    const ey = g.cy + Math.sin(endA) * g.trackR;
+    this._nodes.beatArc.setAttribute("d", `M ${sx.toFixed(1)} ${sy.toFixed(1)} A ${g.trackR.toFixed(1)} ${g.trackR.toFixed(1)} 0 0 1 ${ex.toFixed(1)} ${ey.toFixed(1)}`);
+    this._nodes.beatHead.setAttribute("cx", ex.toFixed(1));
+    this._nodes.beatHead.setAttribute("cy", ey.toFixed(1));
 
-    // 1. Expanding tempo pulse wave from the track ring
-    const nextBeatRings = [];
-    for (const r of this._beatRings) {
-      r.age += dt;
-      if (r.age >= r.maxAge) continue;
-      nextBeatRings.push(r);
-      const p = r.age / r.maxAge;
-      const rad = trackR + p * minDim * 0.16;
-      const alpha = (1 - p) * (r.isDownbeat ? 0.72 : 0.42);
-      ctx.strokeStyle = rgba(r.isDownbeat ? c3 : c0, alpha);
-      ctx.lineWidth = r.isDownbeat ? 2.6 : 1.6;
-      ctx.beginPath();
-      ctx.arc(cx, cy, rad, 0, Math.PI * 2);
-      ctx.stroke();
-    }
-    this._beatRings = nextBeatRings;
+    const [c0, , , c3] = this.palette;
+    this._nodes.beatNodes.forEach((node, b) => {
+      const active = b === beatInBar && isPlaying;
+      const baseR = b === 0 ? 6.5 : 4.8;
+      node.setAttribute("r", (baseR + (active ? beat * 5.2 : 0)).toFixed(1));
+      node.setAttribute("fill", active ? "#ffffff" : b === 0 ? c3 : c0);
+      node.setAttribute("opacity", active ? "1" : b === 0 ? "0.65" : "0.38");
+    });
 
-    // 2. Subtle tempo orbit circle
-    ctx.strokeStyle = rgba([255, 255, 255], 0.14);
-    ctx.lineWidth = 1.5;
-    ctx.beginPath();
-    ctx.arc(cx, cy, trackR, 0, Math.PI * 2);
-    ctx.stroke();
-
-    // 3. Sweeping phase arc moving cleanly from beat to beat (4 beats per revolution)
-    const startAngle = -Math.PI * 0.5 + (beatInBar / 4) * Math.PI * 2;
-    const sweepAngle = startAngle + (beatProg / 4) * Math.PI * 2;
-    ctx.strokeStyle = rgba(c3, 0.78);
-    ctx.lineWidth = compact ? 2.4 : 3.2;
-    ctx.lineCap = "round";
-    ctx.beginPath();
-    ctx.arc(cx, cy, trackR, startAngle, sweepAngle);
-    ctx.stroke();
-
-    // Orbiting phase head
-    const headX = cx + Math.cos(sweepAngle) * trackR;
-    const headY = cy + Math.sin(sweepAngle) * trackR;
-    ctx.fillStyle = "rgba(255, 255, 255, 0.95)";
-    ctx.beginPath();
-    ctx.arc(headX, headY, compact ? 3 : 4.2, 0, Math.PI * 2);
-    ctx.fill();
-
-    // 4. Four 4/4 measure beat nodes (12, 3, 6, 9 o'clock)
-    for (let b = 0; b < 4; b += 1) {
-      const theta = -Math.PI * 0.5 + (b / 4) * Math.PI * 2;
-      const nx = cx + Math.cos(theta) * trackR;
-      const ny = cy + Math.sin(theta) * trackR;
-      const isActive = b === beatInBar && isPlaying;
-      const isDownbeat = b === 0;
-      const baseNodeR = compact ? (isDownbeat ? 5 : 3.6) : isDownbeat ? 7.5 : 5.5;
-      const nodeR = baseNodeR + (isActive ? beat * (compact ? 4 : 6.5) : 0);
-
-      if (isActive) {
-        const halo = ctx.createRadialGradient(nx, ny, 0, nx, ny, nodeR * 2.8);
-        halo.addColorStop(0, rgba(isDownbeat ? c3 : c0, 0.65 * beat));
-        halo.addColorStop(1, rgba(c2, 0));
-        ctx.fillStyle = halo;
-        ctx.beginPath();
-        ctx.arc(nx, ny, nodeR * 2.8, 0, Math.PI * 2);
-        ctx.fill();
-      }
-
-      ctx.fillStyle = isActive
-        ? "rgba(255, 255, 255, 0.96)"
-        : rgba(isDownbeat ? c3 : c1, isDownbeat ? 0.55 : 0.34);
-      ctx.beginPath();
-      ctx.arc(nx, ny, nodeR, 0, Math.PI * 2);
-      ctx.fill();
-    }
-
-    // 5. Minimal central horizontal beat-bar gauge (reacts purely to beat pulse)
-    const barW = minDim * (0.2 + beat * 0.14 + bass * 0.06);
-    const barH = compact ? 3 : 4;
-    const barGrad = ctx.createLinearGradient(cx - barW * 0.5, cy, cx + barW * 0.5, cy);
-    barGrad.addColorStop(0, rgba(c0, 0.3));
-    barGrad.addColorStop(0.5, rgba(c3, 0.85 + beat * 0.15));
-    barGrad.addColorStop(1, rgba(c1, 0.3));
-    ctx.fillStyle = barGrad;
-    ctx.beginPath();
-    if (typeof ctx.roundRect === "function") {
-      ctx.roundRect(cx - barW * 0.5, cy - barH * 0.5, barW, barH, barH * 0.5);
-    } else {
-      ctx.rect(cx - barW * 0.5, cy - barH * 0.5, barW, barH);
-    }
-    ctx.fill();
-
-    ctx.restore();
+    const barW = g.minDim * (0.2 + beat * 0.15 + bass * 0.06);
+    this._nodes.beatCenterBar.setAttribute("x", (g.cx - barW * 0.5).toFixed(1));
+    this._nodes.beatCenterBar.setAttribute("width", barW.toFixed(1));
   }
 
-  _drawWave(ctx, compact = false) {
-    const w = this.width;
-    const h = this.height;
-    const reserveBottom = compact ? 6 : h <= 215 ? 38 : 50;
-    const reserveTop = compact ? 6 : h <= 215 ? 16 : 24;
-    const availH = Math.max(40, h - reserveBottom - reserveTop);
-    const midY = reserveTop + availH * 0.5;
+  _renderWave() {
+    const g = this._nodes.waveGeom;
+    if (!g) return;
     const { bass, mid, high, beat } = this.smooth;
-    const [c0, c1, c2, c3] = this.currentRgb;
-
-    // Soft central ambient glow
-    const glow = ctx.createRadialGradient(w * 0.5, midY, 8, w * 0.5, midY, Math.max(w, availH) * 0.52);
-    glow.addColorStop(0, rgba(c0, 0.22 + bass * 0.22));
-    glow.addColorStop(0.6, rgba(c1, 0.08 + mid * 0.1));
-    glow.addColorStop(1, rgba(c2, 0));
-    ctx.fillStyle = glow;
-    ctx.fillRect(0, 0, w, h);
-
-    const layers = [
-      { color: c0, freq: 1.8, speed: 1.0, amp: 0.22 * (0.4 + bass * 0.95), alpha: 0.42, width: 2.4, phaseOff: 0 },
-      { color: c1, freq: 2.5, speed: -1.35, amp: 0.19 * (0.35 + mid * 0.9), alpha: 0.46, width: 2.2, phaseOff: 1.4 },
-      { color: c3, freq: 3.3, speed: 1.75, amp: 0.14 * (0.3 + high * 0.95 + beat * 0.28), alpha: 0.62, width: 1.8, phaseOff: 2.8 },
-      { color: [255, 255, 255], freq: 2.1, speed: 1.25, amp: 0.16 * (0.28 + bass * 0.65 + beat * 0.24), alpha: 0.65, width: 1.4, phaseOff: 0.7 },
+    const configs = [
+      { freq: 1.8, speed: 1.0, amp: 0.24 * (0.4 + bass * 0.95), off: 0 },
+      { freq: 2.5, speed: -1.35, amp: 0.2 * (0.35 + mid * 0.9), off: 1.4 },
+      { freq: 3.2, speed: 1.7, amp: 0.15 * (0.3 + high * 0.95 + beat * 0.28), off: 2.8 },
+      { freq: 2.1, speed: 1.25, amp: 0.17 * (0.28 + bass * 0.65 + beat * 0.24), off: 0.7 },
     ];
-
-    const steps = Math.max(36, Math.floor(w / 5));
-
-    ctx.save();
-    ctx.globalCompositeOperation = "lighter";
-
-    for (const layer of layers) {
-      const points = [];
+    const steps = 32;
+    configs.forEach((cfg, idx) => {
+      let d = "";
       for (let i = 0; i <= steps; i += 1) {
         const u = i / steps;
-        const x = u * w;
-        // Smooth Hann-like envelope so ribbons taper gently into the glass edges
+        const x = u * g.w;
         const env = Math.sin(u * Math.PI);
-        const envSoft = env * env;
-        const primary = Math.sin(u * Math.PI * 2 * layer.freq + this.phase * layer.speed + layer.phaseOff);
-        const harmonic = 0.42 * Math.sin(u * Math.PI * 4.2 * layer.freq - this.phase * 1.6 + layer.phaseOff);
-        const offset = Math.max(-availH * 0.46, Math.min(availH * 0.46, (primary + harmonic) * availH * layer.amp * envSoft));
-        const y = midY + offset;
-        points.push([x, y]);
+        const env2 = env * env;
+        const val =
+          Math.sin(u * Math.PI * 2 * cfg.freq + this.phase * cfg.speed + cfg.off) +
+          0.4 * Math.sin(u * Math.PI * 4.1 * cfg.freq - this.phase * 1.5 + cfg.off);
+        const y = g.midY + Math.max(-g.availH * 0.45, Math.min(g.availH * 0.45, val * g.availH * cfg.amp * env2));
+        d += (i === 0 ? "M " : " L ") + `${x.toFixed(1)} ${y.toFixed(1)}`;
       }
-
-      // Soft luminous ribbon body fill
-      ctx.beginPath();
-      ctx.moveTo(points[0][0], points[0][1]);
-      for (let i = 1; i < points.length; i += 1) {
-        ctx.lineTo(points[i][0], points[i][1]);
+      this._nodes.waveStrokes[idx].setAttribute("d", d);
+      if (idx < 3) {
+        this._nodes.waveFills[idx].setAttribute("d", `${d} L ${g.w.toFixed(1)} ${g.midY.toFixed(1)} L 0 ${g.midY.toFixed(1)} Z`);
       }
-      ctx.lineTo(w, midY);
-      ctx.lineTo(0, midY);
-      ctx.closePath();
-
-      const fillGrad = ctx.createLinearGradient(0, midY - availH * 0.4, 0, midY + availH * 0.4);
-      fillGrad.addColorStop(0, rgba(layer.color, layer.alpha * 0.35));
-      fillGrad.addColorStop(0.5, rgba(layer.color, layer.alpha * 0.14));
-      fillGrad.addColorStop(1, rgba(layer.color, 0));
-      ctx.fillStyle = fillGrad;
-      ctx.fill();
-
-      // Crisp specular crest stroke
-      ctx.beginPath();
-      ctx.moveTo(points[0][0], points[0][1]);
-      for (let i = 1; i < points.length; i += 1) {
-        ctx.lineTo(points[i][0], points[i][1]);
-      }
-      ctx.strokeStyle = rgba(layer.color, Math.min(0.95, layer.alpha + 0.28));
-      ctx.lineWidth = layer.width;
-      ctx.stroke();
-    }
-
-    ctx.restore();
+    });
   }
 
-  _drawSpectrum(ctx, dt, compact = false) {
-    const w = this.width;
-    const h = this.height;
+  _renderSpectrum(dt) {
+    const bars = this._nodes.specBars;
+    const g = this._nodes.specGeom;
+    if (!bars || !g) return;
     const { bass, mid, high, peak, beat } = this.smooth;
-    const [c0, c1, c2, c3] = this.currentRgb;
+    const attack = 1 - Math.exp(-dt * 26);
+    const release = 1 - Math.exp(-dt * 11);
+    let crestD = "";
 
-    const padX = compact ? Math.max(10, w * 0.06) : Math.max(18, w * 0.06);
-    const padTop = compact ? 14 : h <= 215 ? 24 : Math.max(36, h * 0.16);
-    const padBottom = compact ? 14 : h <= 215 ? 40 : Math.max(54, h * 0.22);
-    const usableW = Math.max(32, w - padX * 2);
-    const usableH = Math.max(24, h - padTop - padBottom);
-    const baseY = h - padBottom;
+    for (let i = 0; i < g.count; i += 1) {
+      const u = i / (g.count - 1);
+      const bassW = Math.exp(-Math.pow((u - 0.18) / 0.24, 2));
+      const midW = Math.exp(-Math.pow((u - 0.5) / 0.26, 2));
+      const highW = Math.exp(-Math.pow((u - 0.84) / 0.22, 2));
+      const detail = 0.52 + 0.28 * Math.sin(i * 0.72 + this.phase * 3.1) + 0.2 * Math.cos(i * 1.45 - this.phase * 4.2);
+      const target = clamp01((bass * bassW * 1.18 + mid * midW * 1.12 + high * highW * 1.05 + peak * 0.22 + beat * 0.14 * (1 - Math.abs(u - 0.5))) * detail);
 
-    const minBars = compact ? 12 : 22;
-    const barCount = Math.min(this._barLevels.length, Math.max(minBars, Math.floor(usableW / (compact ? 8 : 10))));
-    const slotW = usableW / barCount;
-    const barW = Math.max(2.5, Math.min(9, slotW * 0.58));
+      const prev = this._specLevels[i];
+      const level = lerp(prev, target, target > prev ? attack : release);
+      this._specLevels[i] = level;
 
-    const heartbeatPts = [];
-    // Single shared vertical bar gradient (eliminates 44 per-bar createLinearGradient allocations)
-    const barGrad = ctx.createLinearGradient(0, baseY, 0, padTop);
-    barGrad.addColorStop(0, rgba(c2, 0.35));
-    barGrad.addColorStop(0.45, rgba(c0, 0.78));
-    barGrad.addColorStop(0.82, rgba(c1, 0.88));
-    barGrad.addColorStop(1, rgba(c3, 0.96));
-    ctx.fillStyle = barGrad;
+      const barH = Math.max(5, level * g.usableH * 0.9);
+      const y = g.baseY - barH;
+      bars[i].setAttribute("y", y.toFixed(1));
+      bars[i].setAttribute("height", barH.toFixed(1));
 
-    for (let i = 0; i < barCount; i += 1) {
-      const u = i / (barCount - 1);
-      // Shape spectrum across bass (left), mid (center), high (right) with musical symmetry
-      const bassWeight = Math.exp(-Math.pow((u - 0.18) / 0.24, 2));
-      const midWeight = Math.exp(-Math.pow((u - 0.5) / 0.26, 2));
-      const highWeight = Math.exp(-Math.pow((u - 0.84) / 0.22, 2));
-
-      const detail =
-        0.52 +
-        0.28 * Math.sin(i * 0.72 + this.phase * 3.1) +
-        0.2 * Math.cos(i * 1.45 - this.phase * 4.2);
-
-      const target = clamp01(
-        (bass * bassWeight * 1.18 +
-          mid * midWeight * 1.12 +
-          high * highWeight * 1.05 +
-          peak * 0.22 +
-          beat * 0.14 * (1 - Math.abs(u - 0.5))) *
-          detail,
-      );
-
-      const attackRate = 1 - Math.exp(-dt * 26);
-      const releaseRate = 1 - Math.exp(-dt * 11);
-      this._barLevels[i] = lerp(
-        this._barLevels[i],
-        target,
-        target > this._barLevels[i] ? attackRate : releaseRate,
-      );
-      const level = this._barLevels[i];
-      const barH = Math.max(5, level * usableH * 0.88);
-      const x = padX + i * slotW + (slotW - barW) * 0.5;
-      const y = baseY - barH;
-
-      const radius = barW * 0.5;
-      ctx.beginPath();
-      if (typeof ctx.roundRect === "function") {
-        ctx.roundRect(x, y, barW, barH, [radius, radius, 2, 2]);
-      } else {
-        ctx.rect(x, y, barW, barH);
-      }
-      ctx.fill();
-
-      heartbeatPts.push([x + barW * 0.5, y - 6 - beat * 5]);
+      const cx = g.padX + i * g.slotW + g.slotW * 0.5;
+      const cy = y - 6 - beat * 4;
+      crestD += (i === 0 ? "M " : " L ") + `${cx.toFixed(1)} ${cy.toFixed(1)}`;
     }
-
-    // Luminous heartbeat wave line gliding over the bar peaks
-    if (heartbeatPts.length > 2) {
-      ctx.save();
-      ctx.globalCompositeOperation = "lighter";
-      ctx.beginPath();
-      ctx.moveTo(heartbeatPts[0][0], heartbeatPts[0][1]);
-      for (let i = 1; i < heartbeatPts.length - 1; i += 1) {
-        const xc = (heartbeatPts[i][0] + heartbeatPts[i + 1][0]) * 0.5;
-        const yc = (heartbeatPts[i][1] + heartbeatPts[i + 1][1]) * 0.5;
-        ctx.quadraticCurveTo(heartbeatPts[i][0], heartbeatPts[i][1], xc, yc);
-      }
-      const last = heartbeatPts[heartbeatPts.length - 1];
-      ctx.lineTo(last[0], last[1]);
-
-      const lineGrad = ctx.createLinearGradient(padX, 0, w - padX, 0);
-      lineGrad.addColorStop(0, rgba(c0, 0.85));
-      lineGrad.addColorStop(0.5, "rgba(255, 255, 255, 0.95)");
-      lineGrad.addColorStop(1, rgba(c3, 0.9));
-
-      ctx.strokeStyle = lineGrad;
-      ctx.lineWidth = 2 + beat * 0.8;
-      ctx.stroke();
-      ctx.restore();
-    }
+    this._nodes.specCrest.setAttribute("d", crestD);
   }
 }

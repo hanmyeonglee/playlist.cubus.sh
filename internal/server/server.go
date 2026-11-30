@@ -181,6 +181,16 @@ func (s *Server) AdminHandler() http.Handler {
 				"tracks":   "/admin/v1/tracks",
 				"settings": "/admin/v1/settings",
 			},
+			"settings_schema": []map[string]any{
+				{
+					"key":   "blur_radius",
+					"label": "Backdrop Blur Radius (px)",
+					"type":  "int",
+					"min":   0,
+					"max":   20,
+					"help":  "Depth-blur radius applied outside the detected Subject when pre-baking new track backdrops (default: 6).",
+				},
+			},
 		})
 	})
 
@@ -325,7 +335,7 @@ func (s *Server) AdminHandler() http.Handler {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "database error"})
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"settings": settings})
+		writeJSON(w, http.StatusOK, settings)
 	})
 
 	mux.HandleFunc("PATCH /admin/v1/settings", func(w http.ResponseWriter, r *http.Request) {
@@ -339,7 +349,7 @@ func (s *Server) AdminHandler() http.Handler {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "update settings failed"})
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"settings": settings})
+		writeJSON(w, http.StatusOK, settings)
 	})
 
 	return s.adminAuthMiddleware(mux)

@@ -1417,7 +1417,6 @@ class PlaylistApp {
     this.lastFrameMs = performance.now();
     this.lastVizFrameMs = 0;
     this.lastUiSyncMs = 0;
-    const VIZ_FRAME_MS = 1000 / 24; // 24fps smooth visualizer while playing
     const UI_SYNC_MS = 200; // 5Hz progress bar + lyrics sync (zero 60fps DOM thrash)
 
     const tick = (nowMs) => {
@@ -1427,6 +1426,11 @@ class PlaylistApp {
       }
       this.rafId = requestAnimationFrame(tick);
 
+      const vizDt =
+        this.lastVizFrameMs > 0
+          ? Math.min(0.05, Math.max(0.001, (nowMs - this.lastVizFrameMs) / 1000))
+          : 1 / 60;
+      this.lastVizFrameMs = nowMs;
       this.lastFrameMs = nowMs;
       this._advanceClock(nowMs);
 
@@ -1439,19 +1443,12 @@ class PlaylistApp {
         this._updateLyricsForTime(this.currentTimeSec, false);
       }
 
-      if (nowMs - this.lastVizFrameMs >= VIZ_FRAME_MS) {
-        const vizDt =
-          this.lastVizFrameMs > 0
-            ? Math.min(0.05, Math.max(0.001, (nowMs - this.lastVizFrameMs) / 1000))
-            : 1 / 24;
-        this.lastVizFrameMs = nowMs;
-        const energy = sampleTrackEnergy(
-          track ? track.analysis : null,
-          this.currentTimeSec,
-          true,
-        );
-        this.visualizer.render(energy, vizDt, true);
-      }
+      const energy = sampleTrackEnergy(
+        track ? track.analysis : null,
+        this.currentTimeSec,
+        true,
+      );
+      this.visualizer.render(energy, vizDt, true);
     };
 
     this.rafId = requestAnimationFrame(tick);
