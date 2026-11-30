@@ -1190,7 +1190,12 @@ class PlaylistApp {
     }
 
     if (activeEntry && !activeEntry.isBreak) {
-      this.dom.spotlightActive.textContent = activeEntry.text;
+      if (this.dom.spotlightActive.textContent !== activeEntry.text) {
+        this.dom.spotlightActive.textContent = activeEntry.text;
+        this.dom.spotlightActive.classList.remove("is-entering");
+        void this.dom.spotlightActive.offsetWidth;
+        this.dom.spotlightActive.classList.add("is-entering");
+      }
       this.dom.spotlightNext.textContent = nextText;
     } else {
       this.dom.spotlightActive.textContent = "♪  ·  ·  ·";
@@ -1203,15 +1208,46 @@ class PlaylistApp {
         const container = this.dom.lyricsScroll;
         const row = this.lyricRowEls[activeDomIdx];
         if (container.clientHeight > 0) {
-          const targetTop =
-            row.offsetTop - container.clientHeight * 0.5 + row.clientHeight * 0.5;
-          container.scrollTo({
-            top: Math.max(0, targetTop),
-            behavior: forceScroll || this.reducedMotion ? "instant" : "smooth",
-          });
+          const targetTop = Math.max(
+            0,
+            row.offsetTop - container.clientHeight * 0.5 + row.clientHeight * 0.5,
+          );
+          if (forceScroll || this.reducedMotion) {
+            this._cancelLyricScroll();
+            container.scrollTop = targetTop;
+          } else {
+            this._smoothScrollLyrics(container, targetTop, 560);
+          }
         }
       }
     }
+  }
+
+  _cancelLyricScroll() {
+    if (this._lyricScrollRaf) {
+      cancelAnimationFrame(this._lyricScrollRaf);
+      this._lyricScrollRaf = null;
+    }
+  }
+
+  _smoothScrollLyrics(container, targetTop, durationMs = 560) {
+    this._cancelLyricScroll();
+    const startTop = container.scrollTop;
+    const delta = targetTop - startTop;
+    if (Math.abs(delta) < 1.5) return;
+    const startMs = performance.now();
+    const step = (nowMs) => {
+      const t = Math.min(1, (nowMs - startMs) / durationMs);
+      // Silky quintic ease-out (Apple Music glide)
+      const ease = 1 - Math.pow(1 - t, 4);
+      container.scrollTop = startTop + delta * ease;
+      if (t < 1) {
+        this._lyricScrollRaf = requestAnimationFrame(step);
+      } else {
+        this._lyricScrollRaf = null;
+      }
+    };
+    this._lyricScrollRaf = requestAnimationFrame(step);
   }
 
   /* ------------------------------------------------------------------------

@@ -7,6 +7,7 @@ import argparse
 import io
 import json
 import os
+import random
 import urllib.parse
 import urllib.request
 
@@ -180,12 +181,23 @@ def extract_palette(img):
     return ["#{:02x}{:02x}{:02x}".format(*c) for c in (c0, c1, dark, c3)]
 
 
-def solve_layout(grid, viz_mode, include_lyrics):
+def solve_layout(grid, viz_mode, include_lyrics, seed=None):
+    rng = random.Random(seed)
     cards = ["lyrics", "queue", "visualizer", "info", "player", "clock"] if include_lyrics else [
         "queue", "visualizer", "info", "player", "clock"
     ]
     cat = dict(CARD_CATALOG)
     cat["visualizer"] = VIZ_CATALOG.get(viz_mode, [(2, 2), (2, 1)])
+
+    # Pick one of 6 distinct compositional archetypes so every song feels fresh while avoiding the Subject
+    archetype = rng.choice([
+        "left_heavy",
+        "right_heavy",
+        "split_frame",
+        "cinematic_bands",
+        "diagonal_a",
+        "diagonal_b",
+    ])
 
     def occ(x, y, w, h):
         tot = pk = 0.0
@@ -198,19 +210,35 @@ def solve_layout(grid, viz_mode, include_lyrics):
         return tot, pk
 
     def prior(cid, x, y, w, h):
-        b = -((abs(x + w / 2.0 - 4.0) / 4.0 + abs(y + h / 2.0 - 2.5) / 2.5) * 0.45)
-        if cid == "player":
-            if y == 4: b -= 1.6
-            if w == 3: b -= 0.45
-        elif cid == "info" and y == 0 and (x == 0 or x + w == 8):
-            b -= 0.8
-        elif cid == "clock" and (y == 0 or y + h == 5) and (x == 0 or x + w == 8):
-            b -= 0.65
-        elif cid == "lyrics" and (x == 0 or x + w == 8):
-            b -= 0.7
-        elif cid == "queue" and (x == 0 or x + w == 8):
-            b -= 0.6
+        cx = x + w / 2.0
+        cy = y + h / 2.0
+        b = rng.uniform(-0.55, 0.55)
+
+        if archetype == "left_heavy":
+            b += (cx / 8.0) * 1.1
+        elif archetype == "right_heavy":
+            b += ((8.0 - cx) / 8.0) * 1.1
+        elif archetype == "split_frame":
+            b -= (abs(cx - 4.0) / 4.0) * 1.1
+        elif archetype == "cinematic_bands":
+            b -= (abs(cy - 2.5) / 2.5) * 1.2
+        elif archetype == "diagonal_a":
+            b += abs((cx / 8.0) - (cy / 5.0)) * 0.9
+        elif archetype == "diagonal_b":
+            b += abs(((8.0 - cx) / 8.0) - (cy / 5.0)) * 0.9
+
+        if cid == "player" and (y == 4 or y == 0):
+            b -= 0.9
+        elif cid == "lyrics" and h >= 3:
+            b -= 0.45
+        elif cid == "visualizer" and w * h >= 2:
+            b -= 0.3
         return b
+
+    rng.shuffle(cards)
+    if "lyrics" in cards:
+        cards.remove("lyrics")
+        cards.insert(0, "lyrics")
 
     cand_lists = {}
     for cid in cards:
@@ -219,9 +247,9 @@ def solve_layout(grid, viz_mode, include_lyrics):
             for y in range(6 - h):
                 for x in range(9 - w):
                     o, pk = occ(x, y, w, h)
-                    cs.append((o * 12.0 + (pk ** 2) * 3.5 + prior(cid, x, y, w, h), x, y, w, h))
+                    cs.append((o * 14.0 + (pk ** 2) * 4.0 + prior(cid, x, y, w, h), x, y, w, h))
         cs.sort(key=lambda t: t[0])
-        cand_lists[cid] = cs[:24]
+        cand_lists[cid] = cs[:26]
 
     beam = [(0.0, 0, {})]
     for cid in cards:
@@ -251,37 +279,49 @@ def main():
     ap.add_argument("--bpm", type=float, default=120)
     ap.add_argument("--viz", default="orb")
     ap.add_argument("--queries", default="")
+    ap.add_argument("--image-url", default="")
+    ap.add_argument("--style", default="photo")
+    ap.add_argument("--source", default="")
     ap.add_argument("--has-lyrics", action="store_true")
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
 
-    queries, pref_style = build_queries(args.title, args.artist, args.bpm, args.viz)
-    if args.queries.strip():
-        llm_qs = [q.strip() for q in args.queries.split("|") if q.strip()]
-        if llm_qs:
-            cat_primary = "010" if pref_style == "illustration" else "100"
-            cat_alt = "100" if cat_primary == "010" else "010"
-            queries = [(llm_qs[0], cat_primary), (llm_qs[0], cat_alt)] + [(q, cat_primary) for q in llm_qs[1:2]] + queries[:1]
-    cands = fetch_candidates(queries, os.environ.get("PIXABAY_API_KEY", "").strip())
-    if not cands:
-        raise SystemExit("no backdrop candidates found")
-
     scored = []
-    for c in cands:
-        try:
-            thumb = download_img(c["thumb_url"])
-            _, arr = compute_saliency_mask(thumb)
-            cov = float(arr.mean())
-            comp = max(0.0, 1.0 - abs(cov - 0.30) / 0.35)
-            bias = 0.08 if c["style"] == pref_style else 0.0
-            scored.append((comp + bias, c))
-        except Exception:
-            pass
-    if not scored:
-        raise SystemExit("all candidates failed download")
+    if args.image_url.strip():
+        winner = {
+            "id": "custom",
+            "style": args.style or "photo",
+            "full_url": args.image_url.strip(),
+            "source": args.source or "",
+        }
+    else:
+        queries, pref_style = build_queries(args.title, args.artist, args.bpm, args.viz)
+        if args.queries.strip():
+            llm_qs = [q.strip() for q in args.queries.split("|") if q.strip()]
+            if llm_qs:
+                cat_primary = "010" if pref_style == "illustration" else "100"
+                cat_alt = "100" if cat_primary == "010" else "010"
+                queries = [(llm_qs[0], cat_primary), (llm_qs[0], cat_alt)] + [(q, cat_primary) for q in llm_qs[1:2]] + queries[:1]
+        cands = fetch_candidates(queries, os.environ.get("PIXABAY_API_KEY", "").strip())
+        if not cands:
+            raise SystemExit("no backdrop candidates found")
 
-    scored.sort(key=lambda x: x[0], reverse=True)
-    winner = scored[0][1]
+        for c in cands:
+            try:
+                thumb = download_img(c["thumb_url"])
+                _, arr = compute_saliency_mask(thumb)
+                cov = float(arr.mean())
+                comp = max(0.0, 1.0 - abs(cov - 0.30) / 0.35)
+                bias = 0.08 if c["style"] == pref_style else 0.0
+                scored.append((comp + bias, c))
+            except Exception:
+                pass
+        if not scored:
+            raise SystemExit("all candidates failed download")
+
+        scored.sort(key=lambda x: x[0], reverse=True)
+        winner = scored[0][1]
+
     full_img = crop_16_9(download_img(winner["full_url"]))
     mask, arr = compute_saliency_mask(full_img)
 
@@ -299,14 +339,25 @@ def main():
     layout = solve_layout(grid, args.viz, args.has_lyrics)
     palette = extract_palette(full_img)
 
-    print(json.dumps({
+    out_payload = {
         "backdrop_style": winner["style"],
         "backdrop_source": winner["source"],
         "palette": palette,
-        "backdrop_candidates": [{"id": c["id"], "style": c["style"], "thumb_url": c["thumb_url"], "source": c["source"]} for _, c in scored[:5]],
         "subject_grid": grid,
         "layout": layout,
-    }))
+    }
+    if scored:
+        out_payload["backdrop_candidates"] = [
+            {
+                "id": c["id"],
+                "style": c["style"],
+                "thumb_url": c["thumb_url"],
+                "full_url": c["full_url"],
+                "source": c["source"],
+            }
+            for _, c in scored[:5]
+        ]
+    print(json.dumps(out_payload))
 
 
 if __name__ == "__main__":

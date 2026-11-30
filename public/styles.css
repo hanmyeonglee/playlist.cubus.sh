@@ -940,10 +940,24 @@ input:focus-visible,
   line-height: 1.24;
   color: #ffffff;
   text-shadow:
-    0 0 calc(16px + var(--beat) * 18px) color-mix(in srgb, var(--c3) 65%, transparent),
+    0 0 18px color-mix(in srgb, var(--c3) 55%, transparent),
     0 2px 14px rgba(0, 0, 0, 0.48);
-  transform: scale(calc(1 + var(--beat) * 0.032));
-  transition: transform 90ms linear, opacity 240ms ease;
+  transition: opacity 380ms var(--spring), transform 420ms var(--spring);
+}
+
+.spotlight-active.is-entering {
+  animation: lyric-glide-in 420ms var(--spring) both;
+}
+
+@keyframes lyric-glide-in {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 10px, 0) scale(0.98);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
 }
 
 .spotlight-next {
@@ -955,6 +969,7 @@ input:focus-visible,
   overflow: hidden;
   text-overflow: ellipsis;
   max-width: 92%;
+  transition: opacity 360ms ease;
 }
 
 /* 1x2 / 2x2 Apple Music scrolling synced list */
@@ -984,52 +999,50 @@ input:focus-visible,
   display: block;
   width: 100%;
   text-align: left;
-  padding: 5px 8px;
+  padding: 6px 10px;
   border-radius: 12px;
   font-size: clamp(0.92rem, 4.2cqw, 1.18rem);
   font-weight: 700;
   letter-spacing: -0.02em;
-  line-height: 1.32;
-  color: rgba(255, 255, 255, 0.34);
-  filter: blur(1.4px);
+  line-height: 1.34;
+  color: rgba(255, 255, 255, 0.92);
+  opacity: 0.24;
   transform-origin: left center;
-  transform: scale(0.97);
+  transform: translate3d(0, 0, 0) scale(0.95);
   transition:
-    color 320ms var(--spring),
-    filter 320ms var(--spring),
-    transform 320ms var(--spring),
-    text-shadow 320ms ease,
-    background-color 180ms ease;
+    opacity 480ms var(--spring),
+    transform 520ms var(--spring),
+    text-shadow 480ms ease,
+    background-color 200ms ease;
 }
 
 .lyric-line:hover {
-  color: rgba(255, 255, 255, 0.88);
-  filter: blur(0px);
+  opacity: 0.88;
   background: rgba(255, 255, 255, 0.08);
 }
 
 .lyric-line[data-dist="1"] {
-  color: rgba(255, 255, 255, 0.56);
-  filter: blur(0.55px);
+  opacity: 0.5;
+  transform: translate3d(0, 0, 0) scale(0.98);
 }
 
 .lyric-line[data-dist="2"] {
-  color: rgba(255, 255, 255, 0.38);
-  filter: blur(1.1px);
+  opacity: 0.32;
+  transform: translate3d(0, 0, 0) scale(0.96);
 }
 
 .lyric-line.is-active {
   color: #ffffff;
-  filter: blur(0px);
-  transform: scale(calc(1.03 + var(--beat) * 0.018));
+  opacity: 1;
+  transform: translate3d(4px, 0, 0) scale(1.03);
   text-shadow:
-    0 0 22px color-mix(in srgb, var(--c3) 62%, transparent),
+    0 0 22px color-mix(in srgb, var(--c3) 56%, transparent),
     0 2px 12px rgba(0, 0, 0, 0.45);
 }
 
 .lyric-line.is-plain {
-  color: rgba(255, 255, 255, 0.78);
-  filter: none;
+  color: rgba(255, 255, 255, 0.8);
+  opacity: 0.85;
   transform: none;
   cursor: default;
 }

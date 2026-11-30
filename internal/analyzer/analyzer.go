@@ -838,6 +838,84 @@ func (w *Worker) runBackdropScript(ctx context.Context, title, artist string, bp
 	return parsed
 }
 
+type BackdropCandidate struct {
+	ID       string `json:"id"`
+	Style    string `json:"style"`
+	ThumbURL string `json:"thumb_url"`
+	FullURL  string `json:"full_url"`
+	Source   string `json:"source"`
+}
+
+// ApplyBackdropCandidate switches a track's backdrop to one of its stored candidates and re-bakes its WebP + layout.
+func (w *Worker) ApplyBackdropCandidate(ctx context.Context, trackID, candidateID string) (*db.Track, error) {
+	track, err := w.store.GetTrack(ctx, trackID, false)
+	if err != nil || track == nil {
+		return nil, errors.New("track not found")
+	}
+	var cands []BackdropCandidate
+	if err := json.Unmarshal(track.BackdropCandidates, &cands); err != nil || len(cands) == 0 {
+		return nil, errors.New("no backdrop candidates stored for this track (run Reanalyze first)")
+	}
+	var chosen *BackdropCandidate
+	for i := range cands {
+		if cands[i].ID == candidateID {
+			chosen = &cands[i]
+			break
+		}
+	}
+	if chosen == nil || chosen.FullURL == "" {
+		return nil, errors.New("candidate not found or missing full_url (run Reanalyze first)")
+	}
+
+	outWebp := filepath.Join(w.dataDir, "backdrops", trackID+".webp")
+	_ = os.MkdirAll(filepath.Dir(outWebp), 0o755)
+	scriptPath := filepath.Join(w.scriptsDir, "analyze_backdrop.py")
+
+	args := []string{
+		scriptPath,
+		"--title", track.Title,
+		"--artist", track.Artist,
+		"--bpm", fmt.Sprintf("%.0f", track.BPM),
+		"--viz", track.VisualizerMode,
+		"--image-url", chosen.FullURL,
+		"--style", chosen.Style,
+		"--source", chosen.Source,
+		"--out", outWebp,
+	}
+	if track.LyricsType != "none" {
+		args = append(args, "--has-lyrics")
+	}
+	cmd := exec.CommandContext(ctx, "python3", args...)
+	var out, errBuf bytes.Buffer
+	cmd.Stdout = &out
+	cmd.Stderr = &errBuf
+	if err := cmd.Run(); err != nil {
+		return nil, fmt.Errorf("backdrop bake failed: %s", strings.TrimSpace(errBuf.String()))
+	}
+	var res backdropResult
+	if err := json.Unmarshal(out.Bytes(), &res); err != nil {
+		return nil, fmt.Errorf("parse backdrop output: %w", err)
+	}
+
+	updated := *track
+	updated.BackdropURL = fmt.Sprintf("/backdrops/%s.webp?v=%d", trackID, time.Now().Unix())
+	updated.BackdropStyle = res.Style
+	updated.BackdropSource = res.Source
+	if len(res.Palette) > 0 {
+		updated.Palette = res.Palette
+	}
+	if len(res.SubjectGrid) > 0 {
+		updated.SubjectGrid = res.SubjectGrid
+	}
+	if len(res.Layout) > 0 {
+		updated.Layout = res.Layout
+	}
+	if err := w.store.SaveTrackAnalysis(ctx, updated); err != nil {
+		return nil, err
+	}
+	return w.store.GetTrack(ctx, trackID, false)
+}
+
 func defaultLayoutJSON(hasLyrics bool) json.RawMessage {
 	if hasLyrics {
 		return json.RawMessage(`{"info":{"x":0,"y":0,"w":2,"h":2},"queue":{"x":0,"y":2,"w":2,"h":3},"visualizer":{"x":6,"y":0,"w":2,"h":2},"lyrics":{"x":5,"y":2,"w":3,"h":3},"player":{"x":2,"y":4,"w":3,"h":1},"clock":{"x":2,"y":0,"w":2,"h":1}}`)

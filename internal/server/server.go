@@ -309,6 +309,31 @@ func (s *Server) AdminHandler() http.Handler {
 		writeJSON(w, http.StatusAccepted, map[string]string{"status": "queued", "id": id})
 	})
 
+	mux.HandleFunc("POST /admin/v1/tracks/{id}/backdrop", func(w http.ResponseWriter, r *http.Request) {
+		id := r.PathValue("id")
+		if !safeTrackID.MatchString(id) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid track id"})
+			return
+		}
+		var req struct {
+			CandidateID string `json:"candidate_id"`
+		}
+		if err := decodeJSON(r, &req); err != nil || strings.TrimSpace(req.CandidateID) == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "candidate_id required"})
+			return
+		}
+		if s.worker == nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "worker unavailable"})
+			return
+		}
+		updated, err := s.worker.ApplyBackdropCandidate(r.Context(), id, strings.TrimSpace(req.CandidateID))
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, updated)
+	})
+
 	mux.HandleFunc("DELETE /admin/v1/tracks/{id}", func(w http.ResponseWriter, r *http.Request) {
 		id := r.PathValue("id")
 		if !safeTrackID.MatchString(id) {
