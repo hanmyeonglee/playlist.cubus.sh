@@ -455,22 +455,51 @@ func syntheticFallbackAnalysis(durSec int) (AudioAnalysis, float64, float64) {
 }
 
 type lrclibResult struct {
+	TrackName    string  `json:"trackName"`
+	ArtistName   string  `json:"artistName"`
 	Duration     float64 `json:"duration"`
 	Instrumental bool    `json:"instrumental"`
 	SyncedLyrics string  `json:"syncedLyrics"`
 	PlainLyrics  string  `json:"plainLyrics"`
 }
 
-func fetchLRCLIBLyrics(ctx context.Context, title, artist string, ytDurSec int) (string, string, string, string) {
-	client := &http.Client{Timeout: 8 * time.Second}
-	q := url.Values{}
-	q.Set("track_name", title)
-	if artist != "" {
-		q.Set("artist_name", artist)
+func pickBestLRCLIB(candidates []lrclibResult, ytDurSec int) *lrclibResult {
+	var best *lrclibResult
+	bestScore := -1e9
+	for i := range candidates {
+		c := &candidates[i]
+		if c.Instrumental {
+			continue
+		}
+		hasSync := strings.TrimSpace(c.SyncedLyrics) != ""
+		hasPlain := strings.TrimSpace(c.PlainLyrics) != ""
+		if !hasSync && !hasPlain {
+			continue
+		}
+		score := 0.0
+		if hasSync {
+			score += 100.0
+		} else {
+			score += 20.0
+		}
+		if c.Duration > 0 && ytDurSec > 0 {
+			diff := math.Abs(c.Duration - float64(ytDurSec))
+			score -= math.Min(diff, 60.0)
+		}
+		if score > bestScore {
+			bestScore = score
+			best = c
+		}
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://lrclib.net/api/get?"+q.Encode(), nil)
+	return best
+}
+
+func queryLRCLIBSearch(ctx context.Context, client *http.Client, query string) []lrclibResult {
+	q := url.Values{}
+	q.Set("q", strings.TrimSpace(query))
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://lrclib.net/api/search?"+q.Encode(), nil)
 	if err != nil {
-		return "none", "", "", "instrumental"
+		return nil
 	}
 	req.Header.Set("User-Agent", "playlist.cubus.sh/1.0")
 	resp, err := client.Do(req)
@@ -478,25 +507,68 @@ func fetchLRCLIBLyrics(ctx context.Context, title, artist string, ytDurSec int) 
 		if resp != nil {
 			resp.Body.Close()
 		}
-		return "none", "", "", "instrumental"
+		return nil
 	}
 	defer resp.Body.Close()
-	var res lrclibResult
-	if err := json.NewDecoder(resp.Body).Decode(&res); err != nil {
+	var list []lrclibResult
+	if err := json.NewDecoder(resp.Body).Decode(&list); err != nil {
+		return nil
+	}
+	return list
+}
+
+func fetchLRCLIBLyrics(ctx context.Context, title, artist string, ytDurSec int) (string, string, string, string) {
+	client := &http.Client{Timeout: 8 * time.Second}
+
+	// 1. Try exact /api/get first
+	var chosen *lrclibResult
+	q := url.Values{}
+	q.Set("track_name", title)
+	if artist != "" {
+		q.Set("artist_name", artist)
+	}
+	if ytDurSec > 0 {
+		q.Set("duration", fmt.Sprintf("%d", ytDurSec))
+	}
+	if req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://lrclib.net/api/get?"+q.Encode(), nil); err == nil {
+		req.Header.Set("User-Agent", "playlist.cubus.sh/1.0")
+		if resp, err := client.Do(req); err == nil {
+			if resp.StatusCode == http.StatusOK {
+				var res lrclibResult
+				if json.NewDecoder(resp.Body).Decode(&res) == nil && !res.Instrumental &&
+					(strings.TrimSpace(res.SyncedLyrics) != "" || strings.TrimSpace(res.PlainLyrics) != "") {
+					chosen = &res
+				}
+			}
+			resp.Body.Close()
+		}
+	}
+
+	// 2. Fallback to fuzzy /api/search (handles Korean/romanized artist variants & missing album)
+	if chosen == nil && artist != "" {
+		if list := queryLRCLIBSearch(ctx, client, title+" "+artist); len(list) > 0 {
+			chosen = pickBestLRCLIB(list, ytDurSec)
+		}
+	}
+	if chosen == nil && title != "" {
+		if list := queryLRCLIBSearch(ctx, client, title); len(list) > 0 {
+			chosen = pickBestLRCLIB(list, ytDurSec)
+		}
+	}
+
+	if chosen == nil {
 		return "none", "", "", "instrumental"
 	}
-	if res.Instrumental {
-		return "none", "", "", "instrumental"
-	}
+
 	syncStatus := "aligned"
-	if res.Duration > 0 && math.Abs(res.Duration-float64(ytDurSec)) > 3.5 {
+	if chosen.Duration > 0 && math.Abs(chosen.Duration-float64(ytDurSec)) > 3.5 {
 		syncStatus = "needs_review"
 	}
-	if strings.TrimSpace(res.SyncedLyrics) != "" {
-		return "synced", res.SyncedLyrics, res.PlainLyrics, syncStatus
+	if strings.TrimSpace(chosen.SyncedLyrics) != "" {
+		return "synced", chosen.SyncedLyrics, chosen.PlainLyrics, syncStatus
 	}
-	if strings.TrimSpace(res.PlainLyrics) != "" {
-		return "plain", "", res.PlainLyrics, "plain"
+	if strings.TrimSpace(chosen.PlainLyrics) != "" {
+		return "plain", "", chosen.PlainLyrics, "plain"
 	}
 	return "none", "", "", "instrumental"
 }
