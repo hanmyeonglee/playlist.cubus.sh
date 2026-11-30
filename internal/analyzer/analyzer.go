@@ -163,8 +163,12 @@ func (w *Worker) processTrack(ctx context.Context, trackID string) error {
 		analysis, bpm, percussionRatio = syntheticFallbackAnalysis(durSec)
 	}
 
-	// 3. Fetch lyrics from LRCLIB & check duration drift
-	lyricsType, lyricsLRC, lyricsPlain, syncStatus := fetchLRCLIBLyrics(ctx, title, artist, durSec)
+	// 3. Fetch lyrics from LRCLIB & auto-align using SponsorBlock music_offtopic (intro + mid-MV breaks)
+	lyricsType, lyricsLRC, lyricsPlain, lrcDur, syncStatus := fetchLRCLIBLyrics(ctx, title, artist, durSec)
+	lyricsOffsetMS := 0
+	if lyricsType == "synced" {
+		lyricsLRC, lyricsOffsetMS, syncStatus = alignLyricsToYouTube(ctx, track.YouTubeID, lyricsLRC, durSec, lrcDur, analysis)
+	}
 
 	// 4. Auto-select 1 of 5 visualizer modes based on audio features
 	vizMode := chooseVisualizerMode(lyricsType, bpm, percussionRatio)
@@ -185,7 +189,7 @@ func (w *Worker) processTrack(ctx context.Context, trackID string) error {
 	updated.LyricsType = lyricsType
 	updated.LyricsLRC = lyricsLRC
 	updated.LyricsPlain = lyricsPlain
-	updated.LyricsOffsetMS = 0
+	updated.LyricsOffsetMS = lyricsOffsetMS
 	updated.LyricsSyncStatus = syncStatus
 	updated.Analysis = analysisRaw
 	updated.Palette = bpRes.Palette
@@ -517,7 +521,7 @@ func queryLRCLIBSearch(ctx context.Context, client *http.Client, query string) [
 	return list
 }
 
-func fetchLRCLIBLyrics(ctx context.Context, title, artist string, ytDurSec int) (string, string, string, string) {
+func fetchLRCLIBLyrics(ctx context.Context, title, artist string, ytDurSec int) (string, string, string, float64, string) {
 	client := &http.Client{Timeout: 8 * time.Second}
 
 	// 1. Try exact /api/get first
@@ -557,7 +561,7 @@ func fetchLRCLIBLyrics(ctx context.Context, title, artist string, ytDurSec int) 
 	}
 
 	if chosen == nil {
-		return "none", "", "", "instrumental"
+		return "none", "", "", 0, "instrumental"
 	}
 
 	syncStatus := "aligned"
@@ -565,12 +569,156 @@ func fetchLRCLIBLyrics(ctx context.Context, title, artist string, ytDurSec int) 
 		syncStatus = "needs_review"
 	}
 	if strings.TrimSpace(chosen.SyncedLyrics) != "" {
-		return "synced", chosen.SyncedLyrics, chosen.PlainLyrics, syncStatus
+		return "synced", chosen.SyncedLyrics, chosen.PlainLyrics, chosen.Duration, syncStatus
 	}
 	if strings.TrimSpace(chosen.PlainLyrics) != "" {
-		return "plain", "", chosen.PlainLyrics, "plain"
+		return "plain", "", chosen.PlainLyrics, chosen.Duration, "plain"
 	}
-	return "none", "", "", "instrumental"
+	return "none", "", "", 0, "instrumental"
+}
+
+type sponsorSegment struct {
+	Category string     `json:"category"`
+	Segment  [2]float64 `json:"segment"`
+}
+
+var lrcTimeTagRe = regexp.MustCompile(`\[(\d{1,2}):(\d{2})(?:[.:](\d{1,3}))?\]`)
+
+// alignLyricsToYouTube maps studio LRC timestamps onto the YouTube video timeline using
+// SponsorBlock music_offtopic segments (handling both intros and mid-MV breaks), with an
+// audio-onset fallback when SponsorBlock has no data.
+func alignLyricsToYouTube(ctx context.Context, youtubeID, lrc string, ytDurSec int, lrcDur float64, analysis AudioAnalysis) (string, int, string) {
+	client := &http.Client{Timeout: 6 * time.Second}
+	sbURL := "https://sponsor.ajay.app/api/skipSegments?videoID=" + url.QueryEscape(youtubeID) +
+		"&categories=" + url.QueryEscape(`["music_offtopic"]`)
+
+	var segs []sponsorSegment
+	if req, err := http.NewRequestWithContext(ctx, http.MethodGet, sbURL, nil); err == nil {
+		req.Header.Set("User-Agent", "playlist.cubus.sh/1.0")
+		if resp, err := client.Do(req); err == nil {
+			if resp.StatusCode == http.StatusOK {
+				_ = json.NewDecoder(resp.Body).Decode(&segs)
+			}
+			resp.Body.Close()
+		}
+	}
+
+	if len(segs) > 0 {
+		// Sort segments by start time ascending
+		for i := 0; i < len(segs); i++ {
+			for j := i + 1; j < len(segs); j++ {
+				if segs[j].Segment[0] < segs[i].Segment[0] {
+					segs[i], segs[j] = segs[j], segs[i]
+				}
+			}
+		}
+
+		// Compute total non-music duration to verify post-alignment fit against studio duration
+		var totalOfftopic float64
+		var introEnd float64
+		hasMidBreak := false
+		for _, s := range segs {
+			d := s.Segment[1] - s.Segment[0]
+			if d <= 0 {
+				continue
+			}
+			totalOfftopic += d
+			if s.Segment[0] <= 1.5 && s.Segment[1] > introEnd {
+				introEnd = s.Segment[1]
+			} else if s.Segment[0] > 1.5 && s.Segment[1] < float64(ytDurSec)-5.0 {
+				hasMidBreak = true
+			}
+		}
+
+		// Map studio time -> YouTube time by skipping each music_offtopic segment
+		mapStudioToYT := func(studioSec float64) float64 {
+			t := studioSec
+			for _, s := range segs {
+				segStart, segEnd := s.Segment[0], s.Segment[1]
+				if segEnd <= segStart {
+					continue
+				}
+				if segStart <= 1.5 {
+					t += segEnd
+				} else if t >= segStart {
+					t += (segEnd - segStart)
+				}
+			}
+			return t
+		}
+
+		alignedStatus := "aligned"
+		if lrcDur > 0 && math.Abs((float64(ytDurSec)-totalOfftopic)-lrcDur) > 4.0 {
+			alignedStatus = "needs_review"
+		}
+
+		if hasMidBreak {
+			// Rewrite LRC timestamps directly to handle mid-MV dialogue breaks
+			rewritten := lrcTimeTagRe.ReplaceAllStringFunc(lrc, func(tag string) string {
+				m := lrcTimeTagRe.FindStringSubmatch(tag)
+				if len(m) < 3 {
+					return tag
+				}
+				mins := parseIntFast(m[1])
+				secs := parseIntFast(m[2])
+				frac := 0.0
+				if len(m) >= 4 && m[3] != "" {
+					switch len(m[3]) {
+					case 1:
+						frac = float64(parseIntFast(m[3])) / 10.0
+					case 2:
+						frac = float64(parseIntFast(m[3])) / 100.0
+					default:
+						frac = float64(parseIntFast(m[3])) / 1000.0
+					}
+				}
+				ytT := mapStudioToYT(float64(mins*60+secs) + frac)
+				outMin := int(ytT) / 60
+				outSec := ytT - float64(outMin*60)
+				return fmt.Sprintf("[%02d:%05.2f]", outMin, outSec)
+			})
+			return rewritten, 0, alignedStatus
+		}
+		if introEnd > 0 {
+			return lrc, int(math.Round(introEnd * 1000)), alignedStatus
+		}
+	}
+
+	// Fallback: if no SponsorBlock data and MV is longer than studio track, estimate intro silence/onset
+	if lrcDur > 0 && float64(ytDurSec)-lrcDur > 3.5 && len(analysis.Peaks) > 0 && analysis.FPS > 0 {
+		sustained := 0
+		for i, pk := range analysis.Peaks {
+			if pk >= 0.14 {
+				sustained++
+				if sustained >= analysis.FPS/2 {
+					onsetSec := float64(i-sustained+1) / float64(analysis.FPS)
+					if onsetSec >= 1.0 && onsetSec <= float64(ytDurSec)-lrcDur+2.0 {
+						return lrc, int(math.Round(onsetSec * 1000)), "needs_review"
+					}
+					break
+				}
+			} else {
+				sustained = 0
+			}
+		}
+		return lrc, 0, "needs_review"
+	}
+
+	status := "aligned"
+	if lrcDur > 0 && math.Abs(lrcDur-float64(ytDurSec)) > 3.5 {
+		status = "needs_review"
+	}
+	return lrc, 0, status
+}
+
+func parseIntFast(s string) int {
+	n := 0
+	for i := 0; i < len(s); i++ {
+		if s[i] >= '0' && s[i] <= '9' {
+			n = n*10 + int(s[i]-'0')
+		}
+	}
+	return n
 }
 
 func chooseVisualizerMode(lyricsType string, bpm, percussionRatio float64) string {
