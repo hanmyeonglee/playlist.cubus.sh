@@ -30,6 +30,7 @@ func main() {
 	publicDir := envOr("PUBLIC_DIR", "/app/public")
 	dataDir := envOr("DATA_DIR", "/data")
 	scriptsDir := envOr("SCRIPTS_DIR", "/app/scripts")
+	gpuWorkerURL := strings.TrimSpace(os.Getenv("GPU_WORKER_URL"))
 	publicPort := envOr("PORT", "8080")
 	adminPort := envOr("ADMIN_PORT", "9090")
 	adminBindCIDR := strings.TrimSpace(os.Getenv("ADMIN_BIND_CIDR"))
@@ -53,7 +54,7 @@ func main() {
 		logger.Warn("seed skipped or failed", "err", err)
 	}
 
-	worker := analyzer.NewWorker(store, dataDir, scriptsDir, logger)
+	worker := analyzer.NewWorker(store, dataDir, scriptsDir, gpuWorkerURL, logger)
 	defer worker.Close()
 
 	srv, err := server.New(store, worker, publicDir, dataDir, adminToken, adminAllowCIDR, logger)

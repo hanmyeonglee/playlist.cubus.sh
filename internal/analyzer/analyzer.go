@@ -63,20 +63,28 @@ type Worker struct {
 	store      *db.Store
 	dataDir    string
 	scriptsDir string
+	gpuClient  *gpuWorkerClient
 	logger     *slog.Logger
 	queue      chan string
 	stopCh     chan struct{}
 	wg         sync.WaitGroup
 }
 
-func NewWorker(store *db.Store, dataDir, scriptsDir string, logger *slog.Logger) *Worker {
+func NewWorker(store *db.Store, dataDir, scriptsDir, gpuWorkerURL string, logger *slog.Logger) *Worker {
 	if logger == nil {
 		logger = slog.Default()
+	}
+	gpuClient := newGPUWorkerClient(gpuWorkerURL, logger)
+	if gpuClient != nil {
+		logger.Info("GPU worker metadata extraction enabled", "endpoint", gpuClient.redactedEndpoint)
+	} else if strings.TrimSpace(gpuWorkerURL) == "" {
+		logger.Info("GPU_WORKER_URL unset; using heuristic metadata extraction")
 	}
 	w := &Worker{
 		store:      store,
 		dataDir:    dataDir,
 		scriptsDir: scriptsDir,
+		gpuClient:  gpuClient,
 		logger:     logger,
 		queue:      make(chan string, 64),
 		stopCh:     make(chan struct{}),
@@ -757,28 +765,13 @@ type llmMetaResult struct {
 }
 
 func (w *Worker) extractMetadataWithLLM(ctx context.Context, m ytMetadata) (string, string, []string) {
-	scriptPath := filepath.Join(w.scriptsDir, "extract_metadata.py")
-	if _, err := os.Stat(scriptPath); err == nil {
-		cmd := exec.CommandContext(ctx, "python3", scriptPath,
-			"--raw-title", m.Title,
-			"--channel", m.Channel,
-			"--uploader", m.Uploader,
-			"--yt-track", m.Track,
-			"--yt-artist", m.Artist,
-			"--data-dir", w.dataDir,
-		)
-		var out, errBuf bytes.Buffer
-		cmd.Stdout = &out
-		cmd.Stderr = &errBuf
-		if err := cmd.Run(); err == nil {
-			var res llmMetaResult
-			if json.Unmarshal(out.Bytes(), &res) == nil && strings.TrimSpace(res.Title) != "" {
-				w.logger.Info("LLM extracted metadata", "title", res.Title, "artist", res.Artist, "queries", res.BackdropQueries)
-				return strings.TrimSpace(res.Title), strings.TrimSpace(res.Artist), res.BackdropQueries
-			}
-		} else {
-			w.logger.Warn("LLM metadata extraction fallback", "err", err, "stderr", strings.TrimSpace(errBuf.String()))
+	if w.gpuClient != nil {
+		res, err := w.gpuClient.extractMetadata(ctx, m)
+		if err == nil {
+			w.logger.Info("LLM extracted metadata", "title", res.Title, "artist", res.Artist, "queries", res.BackdropQueries)
+			return res.Title, res.Artist, res.BackdropQueries
 		}
+		w.logger.Warn("LLM metadata extraction fallback", "err", err)
 	}
 	t, a := cleanTitleArtist(m)
 	return t, a, nil
